@@ -48,7 +48,7 @@ struct IslandSettingsView: View {
         if values.panelLook == "liquidGlass" {
             number("Glass darkness", "glassOpacity", values.glassOpacity, 0.25...0.95, 0.01, unit: "%", scale: 100)
         }
-        choose("Screen", "screenMode", values.screenMode, [("notch", "Notch"), ("cursor", "Cursor"), ("primary", "Primary")])
+        choose("Screen", "screenMode", values.screenMode, [("external", "External (auto)"), ("notch", "Notch"), ("cursor", "Cursor"), ("primary", "Primary")])
         toggle("Pixel companion", "showPixelPet", values.showPixelPet)
         toggle("Hide when idle", "hideWhenIdle", values.hideWhenIdle)
         toggle("Menu bar icon", "showMenuBarIcon", values.showMenuBarIcon)

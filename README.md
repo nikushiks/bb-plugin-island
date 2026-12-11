@@ -1,6 +1,6 @@
 # BB Island
 
-A native macOS notch companion for BB 0.51. It shows threads that need attention, live work and unread completions, with a small pixel companion whose colour follows what the agent is doing. Permission requests, questions and plan reviews can be answered from the notch. On an external display it uses a floating capsule. Press **⌥Space** to open it.
+A native macOS notch companion for BB 0.51. It shows threads that need attention, live work and unread completions, with a small pixel companion whose colour follows what the agent is doing. Permission requests, questions and plan reviews can be answered from the notch. On an external display it automatically moves to the connected monitor and sits flush with the menu bar as a compact mini-notch (`External (auto)` screen mode, returning to the MacBook notch when unplugged). Press **⌥Space** to open it.
 
 ## Installation
 

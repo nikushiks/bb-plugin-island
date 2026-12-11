@@ -12,7 +12,7 @@ struct IslandSettings: Codable, Equatable, Sendable {
     var nativeEnabled = true
     var panelLook = "black"
     var glassOpacity = 0.68
-    var screenMode = "notch"
+    var screenMode = "external"
     var hideWhenIdle = false
     var showMenuBarIcon = true
     var showPixelPet = true

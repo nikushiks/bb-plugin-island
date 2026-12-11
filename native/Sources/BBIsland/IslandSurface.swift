@@ -74,13 +74,8 @@ struct IslandSurface: View {
 
     private var layer: IslandLayer { geometry.layer }
     private var shape: NotchShape {
-        let h = geometry.size.height
-        if geometry.notched {
-            let bottom: CGFloat = layer.isPanel ? 16 : layer == .toast ? 14 : 11.5
-            return NotchShape(shoulder: geometry.shoulder, topRadius: 0, bottomRadius: bottom)
-        }
-        let r: CGFloat = layer.isPanel ? 16 : h / 2
-        return NotchShape(shoulder: 0, topRadius: r, bottomRadius: r)
+        let bottom: CGFloat = layer.isPanel ? 16 : layer == .toast ? 13.5 : (geometry.notched ? 11.5 : 9.5)
+        return NotchShape(shoulder: geometry.shoulder, topRadius: 0, bottomRadius: bottom)
     }
     private var glass: Bool { state.settings.panelLook == "liquidGlass" && layer.isPanel }
     // A hairline rim that is almost invisible where the shoulders leave the bezel and catches light along the
@@ -124,7 +119,7 @@ struct IslandSurface: View {
             .frame(width: total.width, height: total.height, alignment: .top)
             .clipShape(shape)
             NotchShape(shoulder: shape.shoulder, topRadius: shape.topRadius, bottomRadius: shape.bottomRadius,
-                       closed: !geometry.notched)
+                       closed: false)
                 .stroke(rim, lineWidth: 1)
                 .opacity(lifted ? 1 : 0)
                 .clipShape(shape)
@@ -158,7 +153,7 @@ struct IslandSurface: View {
     }
 
     @ViewBuilder private var content: some View {
-        let width = layer == .collapsed && !geometry.notched ? geometry.size.width : geometry.contentWidth
+        let width = geometry.contentWidth
         Group {
             switch layer {
             case .collapsed: CollapsedIsland(state: state, geometry: geometry)
@@ -253,17 +248,23 @@ private struct CollapsedIsland: View {
                         Spacer(minLength: 0)
                     }
                     .frame(height: geometry.notchHeight)
-                } else if let lead {
-                    HStack(spacing: 8) {
-                        Companion(thread: lead, showPet: state.settings.showPixelPet)
-                        Text(lead.title).font(.system(size: 11, weight: .medium)).foregroundStyle(.white.opacity(0.86))
-                            .lineLimit(1).truncationMode(.tail)
-                        Spacer(minLength: 2)
-                        CountBadge(threads: threads)
-                    }
-                    .padding(.horizontal, 11).frame(height: geometry.size.height)
                 } else {
-                    Companion(thread: nil, showPet: state.settings.showPixelPet).frame(height: geometry.size.height)
+                    // Seat as a compact mini-notch flush inside the external monitor's menu bar.
+                    HStack(spacing: 0) {
+                        Spacer(minLength: 0)
+                        if let lead {
+                            HStack(spacing: 9) {
+                                Companion(thread: lead, showPet: state.settings.showPixelPet, px: 2.2)
+                                CountBadge(threads: threads)
+                            }
+                            .frame(width: IslandMetrics.externalActive)
+                        } else {
+                            Companion(thread: nil, showPet: state.settings.showPixelPet, px: 2.1)
+                                .frame(width: IslandMetrics.externalIdle)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .frame(height: geometry.menuBarHeight)
                 }
             }
             .frame(maxWidth: .infinity)
@@ -281,16 +282,27 @@ private struct TopBand: View {
     @ObservedObject var state: IslandPresentation
     @ObservedObject var geometry: IslandGeometry
     var body: some View {
+        let lead = state.threads.first { $0.status != "idle" }
         if geometry.notched {
             HStack(spacing: 0) {
                 Spacer(minLength: 0)
-                Companion(thread: state.threads.first { $0.status != "idle" }, showPet: state.settings.showPixelPet)
+                Companion(thread: lead, showPet: state.settings.showPixelPet)
                     .frame(width: IslandMetrics.ear)
                 Color.clear.frame(width: geometry.notchWidth)
                 CountBadge(threads: state.threads).frame(width: IslandMetrics.ear)
                 Spacer(minLength: 0)
             }
             .frame(height: geometry.notchHeight)
+        } else {
+            HStack(spacing: 0) {
+                Spacer(minLength: 0)
+                HStack(spacing: 9) {
+                    Companion(thread: lead, showPet: state.settings.showPixelPet, px: 2.2)
+                    CountBadge(threads: state.threads)
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(height: geometry.menuBarHeight)
         }
     }
 }
@@ -313,7 +325,7 @@ private struct ToastDrop: View {
                         Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(.white.opacity(0.42))
                     }
                     .padding(.horizontal, 12)
-                    .frame(height: geometry.notched ? 34 : geometry.size.height)
+                    .frame(height: geometry.notched ? 34 : 32)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)

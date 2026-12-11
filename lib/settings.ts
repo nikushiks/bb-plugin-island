@@ -23,7 +23,7 @@ const shape = {
   maxIdleThreads: z.number().int().min(0).max(20),
   soundVolume: z.number().min(0).max(1),
   panelLook: z.enum(["black", "liquidGlass"]),
-  screenMode: z.enum(["notch", "cursor", "primary"]),
+  screenMode: z.enum(["external", "notch", "cursor", "primary"]),
   soundMode: z.enum(["soft", "retro8bit", "system", "custom", "off"]),
   customSoundDir: z.string().max(4096),
 };
@@ -164,7 +164,7 @@ export function defineSettings(bb: BbPluginApi) {
     screenMode: {
       type: "select",
       label: "Screen mode",
-      default: "notch",
+      default: "external",
       options: [...settingsSchema.shape.screenMode.options],
       experimental_schema: settingsSchema.shape.screenMode,
     },

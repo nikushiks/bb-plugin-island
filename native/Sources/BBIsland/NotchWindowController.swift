@@ -29,11 +29,13 @@ private final class TrackingHost: NSHostingView<IslandSurface> {
 enum IslandMetrics {
     static let ear: CGFloat = 32
     static let shoulder: CGFloat = 9
+    static let externalShoulder: CGFloat = 7
+    static let externalActive: CGFloat = 68
+    static let externalIdle: CGFloat = 44
     static let panel: CGFloat = 364
     static let plan: CGFloat = 448
     static let toast: CGFloat = 308
     static let flash: CGFloat = 248
-    static let capsule: CGFloat = 212
     static let listCap: CGFloat = 290
     static let shadowX: CGFloat = 26
     static let shadowBottom: CGFloat = 34
@@ -52,12 +54,13 @@ final class IslandGeometry: ObservableObject {
     @Published var notched = false
     @Published var notchWidth: CGFloat = 0
     @Published var notchHeight: CGFloat = 0
+    @Published var menuBarHeight: CGFloat = 25
     @Published var layer: IslandLayer = .collapsed
     @Published var size = CGSize(width: 120, height: 30)
     @Published var contentWidth: CGFloat = 120
     @Published var heights: [String: CGFloat] = [:]
-    var shoulder: CGFloat { notched ? IslandMetrics.shoulder : 0 }
-    var band: CGFloat { notched ? notchHeight : 28 }
+    var shoulder: CGFloat { notched ? IslandMetrics.shoulder : IslandMetrics.externalShoulder }
+    var band: CGFloat { notched ? notchHeight : max(26, menuBarHeight) }
 
     func report(_ values: [String: CGFloat]) {
         var next = heights
@@ -121,15 +124,31 @@ final class NotchWindowController {
         geometry.$heights.removeDuplicates().receive(on: RunLoop.main).sink { [weak self] _ in self?.refresh() }.store(in: &subscriptions)
         NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
             .receive(on: RunLoop.main).sink { [weak self] _ in self?.refresh() }.store(in: &subscriptions)
+        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidWakeNotification)
+            .receive(on: RunLoop.main).sink { [weak self] _ in self?.refresh() }.store(in: &subscriptions)
         refresh()
     }
 
+    private static func displayID(of screen: NSScreen) -> CGDirectDisplayID? {
+        guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
+        return CGDirectDisplayID(number.uint32Value)
+    }
+    private static func isExternal(_ screen: NSScreen) -> Bool {
+        guard let id = displayID(of: screen) else { return false }
+        return CGDisplayIsBuiltin(id) == 0
+    }
+    private static func notchedScreen(in screens: [NSScreen]) -> NSScreen? {
+        screens.first { $0.safeAreaInsets.top > 0 && $0.auxiliaryTopLeftArea != nil && $0.auxiliaryTopRightArea != nil }
+    }
     private func screen() -> NSScreen? {
         let screens = NSScreen.screens
         switch state.settings.screenMode {
         case "cursor": return screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? screens.first
         case "primary": return screens.first
-        default: return screens.first { $0.safeAreaInsets.top > 0 && $0.auxiliaryTopLeftArea != nil && $0.auxiliaryTopRightArea != nil } ?? screens.first
+        case "external":
+            // NSScreen.screens[0] holds the primary menu bar, so a primary external monitor is picked first.
+            return screens.first(where: Self.isExternal) ?? Self.notchedScreen(in: screens) ?? screens.first
+        default: return Self.notchedScreen(in: screens) ?? screens.first
         }
     }
     private func trackCursorIfNeeded() {
@@ -149,19 +168,20 @@ final class NotchWindowController {
         }
     }
 
-    private func size(for layer: IslandLayer, notched: Bool, nw: CGFloat, nh: CGFloat, screen: NSRect) -> CGSize {
+    private func size(for layer: IslandLayer, notched: Bool, nw: CGFloat, nh: CGFloat, bar: CGFloat, screen: NSRect) -> CGSize {
         let ears = nw + 2 * IslandMetrics.ear
         let threads = state.threads
         switch layer {
         case .collapsed:
             if notched { return CGSize(width: ears, height: nh) }
-            return threads.contains { $0.status != "idle" } ? CGSize(width: IslandMetrics.capsule, height: 30) : CGSize(width: 64, height: 26)
+            let w = threads.contains { $0.status != "idle" } ? IslandMetrics.externalActive : IslandMetrics.externalIdle
+            return CGSize(width: w, height: bar)
         case .toast:
-            return notched ? CGSize(width: max(IslandMetrics.toast, ears + 48), height: nh + 34) : CGSize(width: IslandMetrics.toast, height: 36)
+            return notched ? CGSize(width: max(IslandMetrics.toast, ears + 48), height: nh + 34) : CGSize(width: IslandMetrics.toast, height: bar + 32)
         case .flash:
-            return notched ? CGSize(width: max(IslandMetrics.flash, ears + 24), height: nh + 30) : CGSize(width: IslandMetrics.flash, height: 34)
+            return notched ? CGSize(width: max(IslandMetrics.flash, ears + 24), height: nh + 30) : CGSize(width: IslandMetrics.flash, height: max(bar, 28))
         default:
-            let band = notched ? nh : 28
+            let band = notched ? nh : max(26, bar)
             let base = layer == .plan ? IslandMetrics.plan : IslandMetrics.panel
             let width = min(screen.width - 24, max(base, nw + 2 * 90))
             let measured = geometry.heights[layer.rawValue] ?? estimatedHeight(for: layer, band: band, count: threads.count)
@@ -184,6 +204,7 @@ final class NotchWindowController {
     func refresh() {
         guard !stopped, let screen = screen() else { return }
         trackCursorIfNeeded()
+        let screenChanged = cursorScreen.map { Self.displayID(of: $0) != Self.displayID(of: screen) } ?? false
         cursorScreen = screen
         let top = screen.safeAreaInsets.top
         let left = screen.auxiliaryTopLeftArea
@@ -192,9 +213,18 @@ final class NotchWindowController {
         let nh = notched ? min(max(top, 18), 64) : 0
         // The camera housing is exactly the gap between the two safe menu bar areas, even if they differ in width.
         let nw = notched ? max(0, min(screen.frame.width * 0.45, (right?.minX ?? 0) - (left?.maxX ?? 0))) : 0
-        if geometry.notched != notched { geometry.notched = notched }
+        let rawBar = screen.frame.maxY - screen.visibleFrame.maxY
+        let bar = rawBar > 12 ? min(max(rawBar.rounded(.down), 22), 40) : 25
+        if geometry.notched != notched {
+            geometry.notched = notched
+            geometry.heights.removeAll()
+        }
         if geometry.notchWidth != nw { geometry.notchWidth = nw }
         if geometry.notchHeight != nh { geometry.notchHeight = nh }
+        if geometry.menuBarHeight != bar {
+            geometry.menuBarHeight = bar
+            if !notched { geometry.heights.removeAll() }
+        }
         let layer = state.layer
         let active = state.threads.contains { $0.status != "idle" }
         monitors(expanded: state.expanded && !state.locked)
@@ -207,13 +237,13 @@ final class NotchWindowController {
             panel.alphaValue = 1
             panel.ignoresMouseEvents = false
         }
-        let body = size(for: layer, notched: notched, nw: nw, nh: nh, screen: screen.frame)
-        let shoulder = notched ? IslandMetrics.shoulder : 0
+        let body = size(for: layer, notched: notched, nw: nw, nh: nh, bar: bar, screen: screen.frame)
+        let shoulder = geometry.shoulder
         let padX = layer == .collapsed ? 0 : IslandMetrics.shadowX
-        let lip = layer == .collapsed && notched ? IslandMetrics.hoverLip : 0
+        let lip = layer == .collapsed ? IslandMetrics.hoverLip : 0
         let padY = layer == .collapsed ? lip : IslandMetrics.shadowBottom
         let center = notched ? ((left?.maxX ?? screen.frame.midX) + (right?.minX ?? screen.frame.midX)) / 2 : screen.frame.midX
-        let topY = screen.frame.maxY - (notched ? 0 : 6)
+        let topY = screen.frame.maxY
         let width = (body.width + 2 * shoulder + 2 * padX).rounded(.up)
         let height = (body.height + padY).rounded(.up)
         let canvasW = layer.isPanel
@@ -225,7 +255,7 @@ final class NotchWindowController {
         hitRect = NSRect(x: islandRect.minX, y: islandRect.minY - lip, width: islandRect.width, height: islandRect.height + lip)
         let settle = NSRect(x: (center - canvasW / 2).rounded(), y: topY - canvasH, width: canvasW, height: canvasH)
         let wasVisible = panel.isVisible
-        apply(settle, layer: layer, body: body, center: center, top: topY, wasVisible: wasVisible)
+        apply(settle, layer: layer, body: body, center: center, top: topY, wasVisible: wasVisible, snap: screenChanged)
         if !wasVisible { panel.orderFrontRegardless() }
         movedMonitors(hasMargins)
         passThrough()
@@ -284,13 +314,13 @@ final class NotchWindowController {
     // 1) resize & flush the panel synchronously with CATransaction actions disabled (visual size unchanged);
     // 2) on the next main-queue turn, spring layer + size together inside the already-sized canvas.
     // Collapses animate immediately inside the existing canvas and snap the invisible frame tight once settled.
-    private func apply(_ target: NSRect, layer: IslandLayer, body: CGSize, center: CGFloat, top: CGFloat, wasVisible: Bool) {
+    private func apply(_ target: NSRect, layer: IslandLayer, body: CGSize, center: CGFloat, top: CGFloat, wasVisible: Bool, snap: Bool) {
         let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        if !wasVisible || reduce {
+        if !wasVisible || snap || reduce {
             cancelPendingCommit()
             shrink?.cancel(); shrink = nil; shrinkTarget = nil
             setFrameSilently(target)
-            commitPresentation(layer: layer, body: body, animated: wasVisible, reduce: reduce)
+            commitPresentation(layer: layer, body: body, animated: wasVisible && !snap, reduce: reduce)
             return
         }
         let current = panel.frame
