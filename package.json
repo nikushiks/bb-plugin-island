@@ -1,0 +1,65 @@
+{
+  "name": "bb-plugin-island",
+  "version": "0.1.0",
+  "description": "Native macOS camera notch companion for BB threads, approvals, questions, and plan reviews.",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nikushiks/bb-plugin-island.git"
+  },
+  "keywords": [
+    "bb-plugin",
+    "notch",
+    "macos",
+    "dynamic-island",
+    "approvals",
+    "notifications",
+    "alerts",
+    "swift",
+    "menubar",
+    "sounds"
+  ],
+  "engines": {
+    "bb": ">=0.51",
+    "bbPluginSdk": ">=0.6.216"
+  },
+  "bb": {
+    "name": "BB Island",
+    "description": "Watch live threads, approve tool calls, answer questions, and review plans right from your MacBook camera notch.",
+    "branding": {
+      "icon": "PanelTop"
+    },
+    "server": "./server.ts",
+    "skills": [
+      "./skills/bb-island"
+    ]
+  },
+  "bbMarketplace": {
+    "category": "thread-management",
+    "secondaryCategories": [
+      "notifications",
+      "utilities"
+    ],
+    "screenshots": [
+      "./screenshots/overview.png",
+      "./screenshots/approval.png",
+      "./screenshots/question.png",
+      "./screenshots/collapsed.png"
+    ]
+  },
+  "dependencies": {
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.216",
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "better-sqlite3": "^12.0.0",
+    "cron-parser": "^5.5.0",
+    "hono": "^4.11.9",
+    "typescript": "^5.7.0"
+  }
+}
