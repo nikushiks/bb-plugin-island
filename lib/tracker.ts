@@ -1,5 +1,13 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { type FSWatcher, watch } from "node:fs";
+import { basename, dirname } from "node:path";
 import { z } from "zod";
+import {
+  DEFAULT_REQUESTS_PATH,
+  type HarnessPaths,
+  readPendingHarnessRequests,
+  toHarnessLockInteraction,
+} from "./harness-lock.ts";
 import { type IslandInteraction, normalizeInteraction, type Pending } from "./interactions.ts";
 import {
   type ActivityKind,
@@ -80,6 +88,7 @@ export function classify(
   now = Date.now(),
   waiting = false,
 ): IslandStatus {
+  if (pending[0]?.rawKind === "harness_lock") return "needs_approval";
   if (pending.some((i) => i.kind === "plan")) return "needs_plan";
   if (pending.some((i) => i.kind === "approval")) return "needs_approval";
   if (pending.length || row.hasPendingInteraction) return "needs_answer";
@@ -220,7 +229,7 @@ const withTimeout = <T>(work: () => Promise<T>, fallback: T): Promise<T> =>
     new Promise<T>((done) => setTimeout(() => done(fallback), rpcTimeoutMs).unref?.()),
   ]);
 
-export function createTracker(bb: BbPluginApi, settings: () => Settings, changed: () => void) {
+export function createTracker(bb: BbPluginApi, settings: () => Settings, changed: () => void, harness: HarnessPaths = {}) {
   const api = bb.sdk.threads,
     entries = new Map<string, Entry>(),
     projects = new Map<string, string>();
@@ -234,6 +243,24 @@ export function createTracker(bb: BbPluginApi, settings: () => Settings, changed
     updating: Promise<void> | null = null,
     dirty = false;
   const settles = new Map<string, NodeJS.Timeout>();
+  let requestWatcher: FSWatcher | undefined, requestTimer: NodeJS.Timeout | undefined;
+  function watchRequests() {
+    const path = harness.requestsPath ?? DEFAULT_REQUESTS_PATH;
+    // Watch the parent: the hook replaces the file atomically on each request.
+    try {
+      requestWatcher = watch(dirname(path), (_, name) => {
+        if (!enabled || (name && name !== basename(path)) || requestTimer) return;
+        requestTimer = setTimeout(() => {
+          requestTimer = undefined;
+          publish();
+          void reconcile();
+        }, 100);
+      });
+      requestWatcher.on("error", () => requestWatcher?.close());
+    } catch {
+      // The periodic reconciliation also covers a missing directory or a lost watcher.
+    }
+  }
   let runsDownUntil = 0;
   function activeChildren(e: Entry) {
     return e.descendants.filter((id) => {
@@ -269,7 +296,8 @@ export function createTracker(bb: BbPluginApi, settings: () => Settings, changed
   }
   function publish() {
     if (!enabled) return;
-    const build = (e: Entry): IslandThread => {
+    const now = Date.now(), requests = readPendingHarnessRequests({ ...harness, nowMs: now });
+    const build = (e: Entry, interactions: IslandInteraction[], status: IslandStatus): IslandThread => {
       const r = e.row, { requestId, ...detail } = e.detail;
       const subs = settings().showSubtasks
         ? e.descendants.map((id) => entries.get(id)).filter((x): x is Entry => Boolean(x))
@@ -293,7 +321,6 @@ export function createTracker(bb: BbPluginApi, settings: () => Settings, changed
             };
           })
         : [];
-      const status = classify(r, e.cards, Date.now(), e.wait != null);
       const waiting = status === "running" && r.status === "idle";
       return {
         ...detail,
@@ -314,7 +341,7 @@ export function createTracker(bb: BbPluginApi, settings: () => Settings, changed
         failedTurnRequestId: r.status === "error" ? requestId : null,
         contextUsage: settings().showContextUsage ? detail.contextUsage : null,
         subtasks: subs,
-        interactions: e.cards,
+        interactions,
       };
     };
     const shown = [...entries.values()].filter((e) => visible(e.row));
@@ -325,14 +352,25 @@ export function createTracker(bb: BbPluginApi, settings: () => Settings, changed
       e.wait = wait;
     }
     const selected = orderThreads(
-      shown.map((e) => ({
-        id: e.row.id,
-        status: classify(e.row, e.cards, Date.now(), e.wait != null),
-        updatedAtMs: e.row.updatedAt,
-      })),
+      shown.map((e) => {
+        // Keep SDK cards intact so a dismissal or expiry takes effect on the next publish.
+        const req = requests.get(e.row.id);
+        let interactions = e.cards;
+        if (req) {
+          if (!e.cards.some((card) => card.id === req.id)) interactions = [toHarnessLockInteraction(req), ...e.cards];
+          alert(e, "approval", req.id, `Замок харнесса: ${req.summary}`);
+        }
+        return {
+          id: e.row.id,
+          entry: e,
+          interactions,
+          status: classify(e.row, interactions, now, e.wait != null),
+          updatedAtMs: e.row.updatedAt,
+        };
+      }),
       settings().maxIdleThreads,
     );
-    const next = selected.map((t) => build(entries.get(t.id)!));
+    const next = selected.map((t) => build(t.entry, t.interactions, t.status));
     const key = JSON.stringify(next);
     if (key !== digest) {
       digest = key;
@@ -398,6 +436,7 @@ export function createTracker(bb: BbPluginApi, settings: () => Settings, changed
     await Promise.all([readWaits(e, signal, true), readFamily([id], signal)]);
     if (signal.aborted || entries.get(id) !== e || e.turn !== turn) return;
     e.wait = waitOf(e);
+    if (readPendingHarnessRequests(harness).has(id)) pending++;
     const reply = e.reply ?? e.detail.lastAssistantPreview;
     if (shouldChime({ row: e.row, pending, wait: e.wait, reply })) alert(e, "completed", key, reply || "Turn completed");
     publish();
@@ -716,7 +755,10 @@ export function createTracker(bb: BbPluginApi, settings: () => Settings, changed
     }
     lastError = null;
     await enrich();
-    if (!signal.aborted) ready = true;
+    if (!signal.aborted && !ready) {
+      ready = true;
+      publish();
+    }
   }
   function reconcile(): Promise<void> {
     if (!enabled) return Promise.resolve();
@@ -778,6 +820,7 @@ export function createTracker(bb: BbPluginApi, settings: () => Settings, changed
       if (enabled) return;
       enabled = true;
       controller = new AbortController();
+      watchRequests();
       timer = setInterval(() => {
         void reconcile();
       }, 15000);
@@ -787,6 +830,10 @@ export function createTracker(bb: BbPluginApi, settings: () => Settings, changed
       enabled = false;
       ready = false;
       controller.abort();
+      requestWatcher?.close();
+      requestWatcher = undefined;
+      clearTimeout(requestTimer);
+      requestTimer = undefined;
       clearInterval(timer);
       clearTimeout(debounce);
       debounce = undefined;

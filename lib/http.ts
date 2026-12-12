@@ -3,9 +3,11 @@ import { z } from "zod";
 import type { IslandSnapshot } from "./contract.ts";
 import { type IslandSettings, settingsPatch } from "./settings.ts";
 import { respondToInteraction } from "./interactions.ts";
+import { HARNESS_REQUEST_PREFIX, type HarnessDeps, respondToHarnessLock } from "./harness-lock.ts";
 import type { Revisions } from "./revisions.ts";
 
 const id = z.string().trim().min(1).max(256);
+const exactId = z.string().min(1).max(256).refine((value) => value === value.trim());
 const target = z.strictObject({ threadId: id });
 const query = z.strictObject({
   afterRevision: z.coerce.number().int().nonnegative().default(0),
@@ -18,6 +20,7 @@ interface Services {
   revision: Revisions;
   save: (change: Partial<IslandSettings>) => Promise<unknown>;
   reconcile: () => void;
+  harnessLock?: HarnessDeps;
 }
 
 async function readBody(request: Request) {
@@ -133,8 +136,11 @@ export function registerHttp(bb: BbPluginApi, s: Services) {
   );
   action(
     "respond",
-    target.extend({ interactionId: id, payload: z.json() }),
-    (args) => respondToInteraction(bb, args.threadId, args.interactionId, args.payload),
+    z.strictObject({ threadId: exactId, interactionId: exactId, payload: z.json() }),
+    ({ threadId, interactionId, payload }) =>
+      interactionId.startsWith(HARNESS_REQUEST_PREFIX)
+        ? respondToHarnessLock(threadId, interactionId, payload, s.harnessLock)
+        : respondToInteraction(bb, threadId, interactionId, payload),
     true,
   );
   action("settings", settingsPatch, s.save);
