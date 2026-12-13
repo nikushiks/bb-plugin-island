@@ -165,8 +165,9 @@ function looksRandom(text: string) {
 }
 const secretLike = (text: string) => SECRET_PREFIX.test(text) || looksRandom(text);
 // A secret inside a path loses only its own segment; a run that is one token (base64 may hold "/") goes whole.
+// "=" counts only as trailing base64 padding, so "VAR=" or "?id=" never glues onto a token and hides its prefix.
 function redactTokens(text: string) {
-  return text.replace(/[A-Za-z0-9+/=_-]{20,}/g, (run) => {
+  return text.replace(/[A-Za-z0-9+/_-]{20,}={0,2}/g, (run) => {
     const pieces = run.split("/"), secret = (piece: string) => piece.length >= 20 && secretLike(piece);
     if (pieces.some(secret)) return pieces.map((piece) => (secret(piece) ? "…" : piece)).join("/");
     return run.length >= 32 && secretLike(run) ? "…" : run;
@@ -178,7 +179,8 @@ export function sanitize(text: string, max: number) {
   const clean = redactTokens(
     text
       .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ")
-      .replace(/\b(token|secret|passw(?:or)?d|api[_-]?key|authorization|bearer|cookie)\b(\s*[=:]\s*|\s+)\S+/gi, "$1$2…"),
+      // "Authorization: Bearer <secret>": the scheme word stays, the secret after it goes.
+      .replace(/\b(token|secret|passw(?:or)?d|api[_-]?key|authorization|bearer|cookie)\b(\s*[=:]\s*|\s+)((?:bearer|basic|token)\s+)?\S+/gi, "$1$2$3…"),
   )
     .replace(/\s+/g, " ")
     .trim();
@@ -400,7 +402,7 @@ export function createRemoteApprove(deps: RemoteDeps) {
       if (openByRoot.get(card.root) === card) openByRoot.delete(card.root);
       delete limits.carded[req.id];
       delete limits.lastCardAt[req.threadId];
-      void saveLimits();
+      await saveLimits();
       return;
     }
     const title = formTitle(req);

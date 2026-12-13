@@ -43,17 +43,20 @@ export function RemoteApproveCard({ interaction, submit, cancel }: PluginPending
   const [working, setWorking] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
+  const [failures, setFailures] = useState(0);
   const secure = typeof window !== "undefined" && window.isSecureContext && Boolean(globalThis.crypto?.subtle);
 
   const refresh = useCallback(async () => {
     const view = await rpc.call("harnessLock.card", { cardId });
     setCard(view);
     setLoadFailed(false);
+    setFailures(0);
     return view;
   }, [rpc, cardId]);
   const reload = useCallback(() => {
     refresh().then(() => setMessage(null), () => {
       setLoadFailed(true);
+      setFailures((n) => n + 1);
       setMessage("Карточка недоступна");
     });
   }, [refresh]);
@@ -61,12 +64,14 @@ export function RemoteApproveCard({ interaction, submit, cancel }: PluginPending
   useEffect(reload, [reload]);
 
   // A freeze or pause ends on the Mac's clock; ask again then, so the field opens by itself.
+  // A failed ask (a drop in mobile signal) re-arms the timer with a growing pause, up to a minute.
   const blockedUntil = card?.status === "open" ? card.frozenUntilMs ?? card.pausedUntilMs : null;
   useEffect(() => {
     if (!blockedUntil) return;
-    const timer = setTimeout(reload, Math.max(5_000, blockedUntil - Date.now() + 1_000));
+    const retryMs = failures ? Math.min(60_000, 5_000 * 2 ** (failures - 1)) : 5_000;
+    const timer = setTimeout(reload, Math.max(retryMs, blockedUntil - Date.now() + 1_000));
     return () => clearTimeout(timer);
-  }, [blockedUntil, card, reload]);
+  }, [blockedUntil, card, failures, reload]);
 
   const done = useCallback(() => submit({ cardId, done: true }).catch(() => undefined), [submit, cardId]);
 
@@ -131,6 +136,8 @@ export function RemoteApproveCard({ interaction, submit, cancel }: PluginPending
     : card?.pausedUntilMs
     ? `Пауза до ${clock(card.pausedUntilMs)}`
     : null;
+  // After a failed ask the freeze or pause on screen may be over already: say that the Mac is not reachable.
+  const note = loadFailed ? message : blocked ?? message;
   const canApprove = secure && open && Boolean(card?.key) && !working;
 
   return (
@@ -189,7 +196,7 @@ export function RemoteApproveCard({ interaction, submit, cancel }: PluginPending
           </div>
         </div>
       )}
-      {(blocked || message) && <div className="text-sm text-muted-foreground">{blocked ?? message}</div>}
+      {note && <div className="text-sm text-muted-foreground">{note}</div>}
       <div className="flex flex-wrap gap-2">
         {open && (
           <button
@@ -211,29 +218,29 @@ export function RemoteApproveCard({ interaction, submit, cancel }: PluginPending
             Отклонить
           </button>
         )}
-        {card === null
-          ? (
-            // Until the Mac answers there is nothing to close: closing would end a live card for good.
-            <button
-              type="button"
-              disabled={!loadFailed}
-              onClick={reload}
-              className="h-9 rounded-md border border-border px-4 text-sm disabled:opacity-50"
-            >
-              {loadFailed ? "Обновить" : "Загрузка…"}
-            </button>
-          )
-          : (
-            // Cancel ends the card for good; the request still waits for Touch ID at the Mac.
-            <button
-              type="button"
-              disabled={working}
-              onClick={() => void (open ? cancel() : done())}
-              className="h-9 rounded-md border border-border px-4 text-sm disabled:opacity-50"
-            >
-              {open ? "Закрыть карточку" : "Закрыть"}
-            </button>
-          )}
+        {(card === null || loadFailed) && (
+          // Before the first answer there is nothing to close (closing would end a live card for good);
+          // after a failed ask, retry sits next to the close button.
+          <button
+            type="button"
+            disabled={!loadFailed}
+            onClick={reload}
+            className="h-9 rounded-md border border-border px-4 text-sm disabled:opacity-50"
+          >
+            {loadFailed ? "Обновить" : "Загрузка…"}
+          </button>
+        )}
+        {card !== null && (
+          // Cancel ends the card for good; the request still waits for Touch ID at the Mac.
+          <button
+            type="button"
+            disabled={working}
+            onClick={() => void (open ? cancel() : done())}
+            className="h-9 rounded-md border border-border px-4 text-sm disabled:opacity-50"
+          >
+            {open ? "Закрыть карточку" : "Закрыть"}
+          </button>
+        )}
       </div>
     </div>
   );

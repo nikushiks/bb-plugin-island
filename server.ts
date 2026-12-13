@@ -76,13 +76,18 @@ export default async function island(bb: BbPluginApi) {
   bb.background.service("remote-approve", {
     async start(signal) {
       if (signal.aborted) return;
+      // Stop at once on abort, even while start() still awaits its first sync, so open() sees it.
+      let wake = () => {};
+      const stop = () => {
+        remote.stop();
+        wake();
+      };
+      signal.addEventListener("abort", stop, { once: true });
       try {
         await remote.start();
-        // The abort may land while start() awaits its first sync; a listener added after it never fires.
-        if (!signal.aborted) {
-          await new Promise<void>((done) => signal.addEventListener("abort", () => done(), { once: true }));
-        }
+        if (!signal.aborted) await new Promise<void>((done) => (wake = done));
       } finally {
+        signal.removeEventListener("abort", stop);
         remote.stop();
       }
     },

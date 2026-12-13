@@ -312,6 +312,9 @@ test("pushes and cards name what is being unlocked: paths stay readable, secrets
   const home = homedir();
   const ghToken = "ghp_" + "Zt8qL2vX9mB4nR7kW1pY6sD3fH5jG0cA2eQ9"; // Invented, shaped like a GitHub token.
   const bare = "Qm9xR2tLp8ZvW3nY7cB1dF6hJ4kS0aE5gT2uV9"; // Invented random key.
+  const aws = "AKIA" + "IOSFODNN7EXAMPLE"; // AWS's documented example key id: few case flips, caught by its prefix.
+  const slack = "xoxb-" + "1234567890123-1234567890123-AbCdEf123456789012345678"; // Invented, Slack-shaped.
+  const bearer = "graniteridgebearervalue"; // Plain lower case: only the Authorization header gives it away.
   const cases = [
     ["thr_granite", "Edit", `Edit: ${home}/Code/agent-kit/hooks/harness-lock.py`, "~/Code/agent-kit/hooks/harness-lock.py"],
     ["thr_ridge", "Bash", `Bash: ${home}/Code/agent-kit/bin/render | python3 ${home}/Code/agent-kit/bin/render`,
@@ -320,6 +323,9 @@ test("pushes and cards name what is being unlocked: paths stay readable, secrets
       "~/Documents/Zinit/Artifacts/social-signals-campaign-2026-12-10/prep/prep.html"],
     ["thr_basalt", "Bash", `Bash: ~/.bb | curl -H x-key:${bare} https://granite.example/api/${ghToken} --token ${bare}`,
       "~/.bb | curl -H x-key:… https://granite.example/api/… --token …"],
+    ["thr_obsidian", "Bash", `Bash: export AWS_ID=${aws} GH=${ghToken} SLACK=${slack}`, "export AWS_ID=… GH=… SLACK=…"],
+    ["thr_shale", "Bash", `Bash: curl -H "Authorization: Bearer ${bearer}" https://granite.example/?id=${aws}`,
+      `curl -H "Authorization: Bearer … https://granite.example/?id=…`],
   ];
   const w = world(t);
   w.threads.set("thr_granite", { visibility: "hidden" }); // So the push body is checked too.
@@ -334,7 +340,8 @@ test("pushes and cards name what is being unlocked: paths stay readable, secrets
     assert.equal(req.title, full.length > 80 ? full.slice(0, 79).trimEnd() + "…" : full);
   }
   assert.equal(w.pushes[0].body, "Замок: Edit · ~/Code/agent-kit/hooks/harness-lock.py");
-  assert.ok(!JSON.stringify([w.forms.map((f) => f.req), w.pushes]).includes(bare.slice(0, 12)));
+  const shown = JSON.stringify([w.forms.map((f) => f.req), w.pushes]);
+  for (const secret of [bare, ghToken, aws, slack, bearer]) assert.ok(!shown.includes(secret.slice(-12)), secret.slice(0, 4));
 });
 
 test("a stop while a card is opening shows no form, and the request still gets its card after the reload", async (t) => {
@@ -353,6 +360,32 @@ test("a stop while a card is opening shows no form, and the request still gets i
   await syncing;
   assert.equal(w.forms.length, 0);
   w.bb.sdk.threads.list = list;
+  m = w.manager();
+  await m.sync();
+  assert.equal(w.forms.length, 1);
+  assert.equal(w.forms[0].signal.aborted, false);
+});
+
+test("a stop while a card's counters save shows no form, and the reload still cards the request", async (t) => {
+  const w = world(t);
+  let m = w.manager(), release, saving = false;
+  const gate = new Promise((done) => (release = done)), kv = w.bb.storage.kv, set = kv.set;
+  kv.set = async (k, v) => {
+    const copy = structuredClone(v);
+    saving = true;
+    await gate;
+    await tick(); // A real kv write lands later than the call.
+    w.kv.set(k, copy);
+  };
+  w.save(w.request("thr_granite"));
+  const syncing = m.sync();
+  for (let i = 0; i < 50 && !saving; i++) await tick();
+  assert.ok(saving, "open() reached its counter save");
+  m.stop();
+  release();
+  await syncing; // Returns only after the rollback is written.
+  assert.equal(w.forms.length, 0);
+  kv.set = set;
   m = w.manager();
   await m.sync();
   assert.equal(w.forms.length, 1);
