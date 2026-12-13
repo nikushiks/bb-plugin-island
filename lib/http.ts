@@ -3,7 +3,13 @@ import { z } from "zod";
 import type { IslandSnapshot } from "./contract.ts";
 import { type IslandSettings, settingsPatch } from "./settings.ts";
 import { respondToInteraction } from "./interactions.ts";
-import { HARNESS_REQUEST_PREFIX, type HarnessDeps, respondToHarnessLock } from "./harness-lock.ts";
+import {
+  ACTION_GATE_REQUEST_PREFIX,
+  HARNESS_REQUEST_PREFIX,
+  type HarnessDeps,
+  respondToActionGate,
+  respondToHarnessLock,
+} from "./harness-lock.ts";
 import type { Revisions } from "./revisions.ts";
 
 const id = z.string().trim().min(1).max(256);
@@ -140,6 +146,8 @@ export function registerHttp(bb: BbPluginApi, s: Services) {
     ({ threadId, interactionId, payload }) =>
       interactionId.startsWith(HARNESS_REQUEST_PREFIX)
         ? respondToHarnessLock(threadId, interactionId, payload, s.harnessLock)
+        : interactionId.startsWith(ACTION_GATE_REQUEST_PREFIX)
+        ? respondToActionGate(threadId, interactionId, payload, s.harnessLock)
         : respondToInteraction(bb, threadId, interactionId, payload),
     true,
   );

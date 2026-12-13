@@ -81,7 +81,9 @@ test("the password appears in no log, file, RPC body, argv, env, push or buffer"
   };
   const m = createRemoteApprove({
     bb, mode: () => "always", paths: { requestsPath, allowlistPath: join(data, "allowlist.json") },
-    pushCheckDelayMs: 0, resolveHelper: () => "/usr/local/libexec/zinit-harness-lock",
+    pushCheckDelayMs: 0,
+    resolveHelper: () => "/usr/local/libexec/zinit-harness-lock",
+    resolveActionHelper: () => "/usr/local/libexec/zinit-harness-lock",
     screen: { isLocked: async () => true, lock: async () => {} },
     runSudo: (request) => {
       buffers.push(request.password);
@@ -97,26 +99,57 @@ test("the password appears in no log, file, RPC body, argv, env, push or buffer"
   };
   const now = Date.now();
   const req = (threadId) => ({ id: `harness-lock:${threadId}:${now}`, threadId, sourceThreadId: "thr_worker", tool: "Edit", summary: "Edit hooks", createdAtMs: now });
-  writeFileSync(requestsPath + ".tmp", JSON.stringify({ schema_version: 1, requests: { thr_granite: req("thr_granite"), thr_ridge: req("thr_ridge") } }));
+  const actionReq = (threadId, ageMs) => ({
+    id: `action-gate:${threadId}:${now - ageMs}`,
+    kind: "action_gate",
+    threadId,
+    sourceThreadId: "thr_worker",
+    actionClass: "db_write",
+    actionKey: "0123456789abcdef0123456789abcdef",
+    tool: "Bash",
+    summary: "psql mothership UPDATE gtm.people",
+    proofSummary: "dry-run 2 rows; rollback exit 0",
+    proofSha: "a".repeat(64),
+    createdAtMs: now - ageMs,
+  });
+  const a1 = actionReq("thr_granite", 100), a2 = actionReq("thr_ridge", 200);
+  writeFileSync(requestsPath + ".tmp", JSON.stringify({
+    schema_version: 1,
+    requests: { thr_granite: req("thr_granite"), thr_ridge: req("thr_ridge") },
+    action_requests: { [a1.id]: a1, [a2.id]: a2 },
+  }));
   renameSync(requestsPath + ".tmp", requestsPath);
   await m.sync();
-  assert.equal(forms.length, 2);
+  assert.equal(forms.length, 4);
 
   const outcomes = [];
-  for (const [form, secret] of [[forms[0], accepted], [forms[1], rejected]]) {
+  for (const [form, secret, isAction] of [
+    [forms[0], accepted, false],
+    [forms[1], rejected, false],
+    [forms[2], accepted, true],
+    [forms[3], rejected, true],
+  ]) {
     const cardId = form.req.payload.cardId;
     const view = await rpc("harnessLock.card", { cardId });
     const bytes = new TextEncoder().encode(secret);
     const ct = await encryptForCard(view.key.spki, oaepLabel(cardId, view.requestId, view.key.nonce), bytes);
     bytes.fill(0);
-    outcomes.push((await rpc("harnessLock.attempt", { cardId, requestId: view.requestId, nonce: view.key.nonce, hours: 12, ct })).outcome);
+    const attemptInput = isAction
+      ? { cardId, requestId: view.requestId, nonce: view.key.nonce, ct }
+      : { cardId, requestId: view.requestId, nonce: view.key.nonce, hours: 12, ct };
+    outcomes.push((await rpc("harnessLock.attempt", attemptInput)).outcome);
     await form.submit({ cardId, done: true });
   }
-  assert.deepEqual(outcomes, ["approved", "wrong_password"]);
-  assert.equal(buffers.length, 2);
+  assert.deepEqual(outcomes, ["approved", "wrong_password", "approved", "wrong_password"]);
+  assert.equal(buffers.length, 4);
   assert.ok(buffers.every((b) => b.every((x) => x === 0)), "password buffers are zeroed");
-  const reports = [1, 2].map((n) => JSON.parse(readFileSync(join(data, `sudo-${n}.json`), "utf8")));
-  assert.deepEqual(reports.map((r) => [r.match, r.lines]), [[true, 1], [false, 1]], "each secret reached sudo's stdin as one line");
+  const reports = [1, 2, 3, 4].map((n) => JSON.parse(readFileSync(join(data, `sudo-${n}.json`), "utf8")));
+  assert.deepEqual(
+    reports.map((r) => [r.match, r.lines]),
+    [[true, 1], [false, 1], [true, 1], [false, 1]],
+    "each secret reached sudo's stdin as one line",
+  );
+  assert.ok(reports[2].args.includes("grant-action"), "third call ran grant-action");
   assert.ok(reports.every((r) => r.ps.length > 0), "argv and env were captured from ps -E");
 
   const places = [
@@ -125,7 +158,7 @@ test("the password appears in no log, file, RPC body, argv, env, push or buffer"
     ...files(join(homedir(), ".bb/plugins/island/logs"), started),
   ];
   const names = new Set(places.map((p) => p.slice(data.length + 1)));
-  for (const name of ["kv.json", "plugin.log", "rpc-bodies.jsonl", "interactions.jsonl", "sudo-1.json", "sudo-2.json"]) {
+  for (const name of ["kv.json", "plugin.log", "rpc-bodies.jsonl", "interactions.jsonl", "sudo-1.json", "sudo-2.json", "sudo-3.json", "sudo-4.json"]) {
     assert.ok(names.has(name), "searched " + name);
   }
   const scan = (label, secret, paths) => {
