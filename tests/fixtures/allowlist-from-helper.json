@@ -1,0 +1,26 @@
+{
+  "allowed_threads": {
+    "thr_29ezy5d5ah": {
+      "expires_at": "2026-12-13T21:43:36.626358+00:00",
+      "granted_at": "2026-12-13T09:43:36.626358+00:00",
+      "reason": "BB Island"
+    },
+    "thr_futurekeys": {
+      "expires_at": "2026-12-13T14:00:00+00:00",
+      "granted_at": "2026-12-13T10:00:00+00:00",
+      "reason": "BB remote \u00b7 password",
+      "request_id": "harness-lock:thr_futurekeys:1797163200000",
+      "scope": "kept as is",
+      "via": "password"
+    },
+    "thr_remote": {
+      "expires_at": "2026-12-14T00:00:00+00:00",
+      "granted_at": "2026-12-13T12:00:00+00:00",
+      "reason": "BB remote \u00b7 password",
+      "request_id": "harness-lock:thr_remote:1797163140000",
+      "via": "password"
+    }
+  },
+  "manual_terminal_until": "2026-12-13T13:00:00+00:00",
+  "schema_version": 1
+}

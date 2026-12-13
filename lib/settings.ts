@@ -27,8 +27,16 @@ const shape = {
   soundMode: z.enum(["soft", "retro8bit", "system", "custom", "off"]),
   customSoundDir: z.string().max(4096),
 };
-// Reads strip keys left behind by older versions; writes from the helper must name known keys only.
-export const settingsSchema = z.object({ ...shape, hoverToOpenDone: z.boolean().default(true) });
+// Writes from the helper must name known keys only.
+export const remoteApprovalModes = ["off", "away", "always"] as const;
+const remoteApproval = z.enum(remoteApprovalModes);
+// Reads strip keys left behind by older versions. remoteApproval is deliberately outside `shape`:
+// the native helper's settings route (settingsPatch) can never switch the password card on.
+export const settingsSchema = z.object({
+  ...shape,
+  hoverToOpenDone: z.boolean().default(true),
+  remoteApproval: remoteApproval.default("off"),
+});
 export type IslandSettings = z.infer<typeof settingsSchema>;
 export const settingsPatch = z.strictObject(shape).partial().refine((v) => Object.keys(v).length > 0);
 
@@ -174,6 +182,14 @@ export function defineSettings(bb: BbPluginApi) {
       default: "soft",
       options: [...settingsSchema.shape.soundMode.options],
       experimental_schema: settingsSchema.shape.soundMode,
+    },
+    remoteApproval: {
+      type: "select",
+      label: "Remote Harness Lock approval (password card on the phone)",
+      description: "off: notch Touch ID only. away: open a password card in BB web when the screen is locked or the notch card waited 2 minutes. always: open it at once.",
+      default: "off",
+      options: [...remoteApprovalModes],
+      experimental_schema: remoteApproval,
     },
     customSoundDir: {
       type: "string",

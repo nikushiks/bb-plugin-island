@@ -1,13 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  closeSync, constants, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync,
-  symlinkSync, writeFileSync,
+  chmodSync, closeSync, constants, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync,
+  renameSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
 import {
+  adminScript,
   DEFAULT_CLI_PATH,
   dismissHarnessRequest,
   readActiveUnlockedThreads,
@@ -18,6 +20,7 @@ import {
   unlockHarnessThread,
 } from "../lib/harness-lock.ts";
 import { registerHttp } from "../lib/http.ts";
+import { HELPER_SHA256, resolveUnlockHelper } from "../lib/helper.ts";
 import { classify, createTracker, orderThreads } from "../lib/tracker.ts";
 
 const decision = (optionId) => ({ action: "decision", optionId });
@@ -40,6 +43,7 @@ function fixture(t) {
   const deps = {
     requestsPath,
     allowlistPath,
+    resolveHelper: () => null,
     runAdmin: async (threadId, cliPath) => { calls.push([threadId, cliPath]); },
   };
   const save = (...rows) => {
@@ -270,6 +274,12 @@ test("tracker watches atomic replacement, deduplicates alerts, and restores SDK 
   assert.deepEqual(tracker.alerts.map((x) => [x.kind, x.summary]), [["approval", "Замок харнесса: Edit guard"]]);
   row.hasPendingInteraction = true;
   listeners.get("interaction.pending")({ thread: row, interaction: plan });
+  // island's own remote password card for this request is not a second card or a second alert.
+  listeners.get("interaction.pending")({ thread: row, interaction: {
+    id: "int_remote", threadId: row.id, status: "pending", createdAt: now,
+    origin: { kind: "plugin", pluginId: "island", rendererId: "harness-lock-remote" },
+    payload: { kind: "plugin", data: { v: 1, cardId: "c".repeat(22) } },
+  } });
   assert.deepEqual(tracker.threads[0].interactions.map((c) => c.id), [a.id, plan.id]);
   assert.equal(tracker.threads[0].status, "needs_approval");
   allow({ thr_a: grant(Date.now() + 60000) });
@@ -277,4 +287,63 @@ test("tracker watches atomic replacement, deduplicates alerts, and restores SDK 
   assert.equal(tracker.threads[0].status, "needs_plan");
   assert.deepEqual(tracker.threads[0].interactions.map((c) => c.id), [plan.id]);
   tracker.stop();
+});
+
+const HELPER = "/usr/local/libexec/zinit-harness-lock";
+test("Touch ID runs the root helper with validated ids from an empty environment, else today's CLI", async (t) => {
+  const { deps, save, read } = fixture(t);
+  const a = request("thr_a"), scripts = [];
+  const withHelper = { ...deps, resolveHelper: () => HELPER, runAdmin: async (...args) => { scripts.push(args); } };
+  save(a);
+  await respondToHarnessLock(a.threadId, a.id, decision("allow_once"), withHelper);
+  assert.deepEqual(scripts, [["thr_a", HELPER,
+    `do shell script "/usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin ${HELPER} unlock thr_a --request ${a.id} --hours 12 --via touch-id" with administrator privileges`]]);
+  assert.deepEqual(read().requests, {});
+  assert.equal(adminScript("thr_a", DEFAULT_CLI_PATH, false),
+    `do shell script "/usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin ${DEFAULT_CLI_PATH} unlock thr_a --hours 12 --reason 'BB Island'" with administrator privileges`);
+  await assert.rejects(unlockHarnessThread("thr_a", withHelper), /request/i);
+  for (const bad of ["harness-lock:thr_b:1", "harness-lock:thr_a:1;id", "harness-lock:thr_a:" + "1".repeat(17)]) {
+    assert.throws(() => adminScript("thr_a", HELPER, true, bad), /request/i);
+  }
+  assert.equal(scripts.length, 1);
+});
+
+test("the root helper is used only when its whole path is root-owned and its hash matches the pin", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "island-helper-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const parent = join(dir, "libexec"), path = join(parent, "zinit-harness-lock");
+  mkdirSync(parent, { mode: 0o755 });
+  chmodSync(dir, 0o755);
+  writeFileSync(path, "#!/usr/bin/python3 -I\n", { mode: 0o755 });
+  const sha256 = createHash("sha256").update(readFileSync(path)).digest("hex");
+  const me = process.getuid();
+  const check = (over = {}) => resolveUnlockHelper({ path, parents: [dir, parent], sha256, ownerUid: me, ...over });
+  assert.equal(check(), path);
+  const withMode = (target, mode, run) => {
+    chmodSync(target, mode);
+    try { return run(); } finally { chmodSync(target, 0o755); }
+  };
+  const cases = [
+    ["wrong owner", () => check({ ownerUid: me + 1 })],
+    ["wrong hash", () => check({ sha256: HELPER_SHA256 })],
+    ["missing", () => check({ path: join(parent, "absent") })],
+    ["writable parent", () => withMode(parent, 0o775, check)],
+    ["writable file", () => withMode(path, 0o775, check)],
+    ["not executable", () => withMode(path, 0o644, check)],
+    ["symlink", () => { const link = join(parent, "link"); symlinkSync(path, link); return check({ path: link }); }],
+    ["symlinked parent", () => {
+      const link = join(dir, "via");
+      symlinkSync(parent, link);
+      return check({ parents: [dir, link], path: join(link, "zinit-harness-lock") });
+    }],
+  ];
+  for (const [name, run] of cases) assert.equal(run(), null, name);
+});
+
+test("the plugin pins agent-kit's helper hash and reads the helper's allowlist output", () => {
+  const pinned = readFileSync(new URL("./fixtures/zinit-harness-lock.sha256", import.meta.url), "utf8").split(/\s+/);
+  assert.equal(pinned[0], HELPER_SHA256);
+  const path = new URL("./fixtures/allowlist-from-helper.json", import.meta.url).pathname;
+  const now = Date.parse("2026-12-13T12:00:00+00:00");
+  assert.deepEqual(readActiveUnlockedThreads(path, now), new Set(["thr_29ezy5d5ah", "thr_futurekeys", "thr_remote"]));
 });

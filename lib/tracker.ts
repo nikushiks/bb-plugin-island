@@ -9,6 +9,13 @@ import {
   toHarnessLockInteraction,
 } from "./harness-lock.ts";
 import { type IslandInteraction, normalizeInteraction, type Pending } from "./interactions.ts";
+import { REMOTE_RENDERER_ID } from "./remote-approve.ts";
+
+// The remote Harness Lock card is island's own form on the root thread. The notch already shows
+// that request as its Touch ID card, so the form must not become a second card, alert or sound.
+export function isOwnRemoteCard(p: Pending) {
+  return p.origin?.kind === "plugin" && p.origin.pluginId === "island" && p.origin.rendererId === REMOTE_RENDERER_ID;
+}
 import {
   type ActivityKind,
   blankDetail,
@@ -431,7 +438,7 @@ export function createTracker(bb: BbPluginApi, settings: () => Settings, changed
     let pending = e.cards.length;
     if (e.row.hasPendingInteraction) {
       const items = await withTimeout(() => api.interactions.list({ threadId: id, signal }), null);
-      pending = items == null ? 1 : items.filter((x) => x.status === "pending").length;
+      pending = items == null ? 1 : items.filter((x) => x.status === "pending" && !isOwnRemoteCard(x)).length;
     }
     await Promise.all([readWaits(e, signal, true), readFamily([id], signal)]);
     if (signal.aborted || entries.get(id) !== e || e.turn !== turn) return;
@@ -562,6 +569,7 @@ export function createTracker(bb: BbPluginApi, settings: () => Settings, changed
     } = {},
   ) {
     if (!enabled || tombstones.has(row.id)) return;
+    if (extra.pending && isOwnRemoteCard(extra.pending)) extra = { ...extra, pending: undefined };
     if (row.archivedAt != null || row.deletedAt != null) {
       remove(row.id);
       return;
@@ -630,7 +638,7 @@ export function createTracker(bb: BbPluginApi, settings: () => Settings, changed
     let items = e.items;
     if (r.hasPendingInteraction || items.length) {
       items = (await api.interactions.list({ threadId: id, signal })).filter((x) =>
-        x.status === "pending"
+        x.status === "pending" && !isOwnRemoteCard(x)
       );
       if (entries.get(id) !== e || signal.aborted) return;
       if (

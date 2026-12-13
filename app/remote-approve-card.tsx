@@ -1,0 +1,209 @@
+// The remote Harness Lock card. Nika types the Mac password here when he is away from the Mac.
+//
+// The password never enters React state, storage, logs or the interaction answer. It is read once
+// from an uncontrolled field, encrypted with the one-use RSA-OAEP key the plugin made for this
+// card (label = card|request|nonce), its bytes are zeroed, and only the ciphertext goes to the
+// plugin over RPC. There is no <form> element, so no browser or password manager offers to save it.
+import { useCallback, useEffect, useRef, useState } from "react";
+import { type PluginPendingInteractionProps, useRpc } from "@get-bb/plugin-sdk/app";
+import type { AttemptView, CardView, remoteApproveContract } from "../lib/remote-approve.ts";
+import { encryptForCard, oaepLabel, passwordBytesValid, randomToken } from "../lib/remote-crypto.ts";
+
+const OUTCOME_TEXT: Record<AttemptView["outcome"], string> = {
+  approved: "Разблокировано",
+  wrong_password: "Неверный пароль",
+  frozen: "Слишком много неверных паролей. Карточка заморожена на 10 минут",
+  paused: "6 неверных паролей за час. Все карточки на паузе",
+  expired: "Запрос истёк",
+  stale: "Запрос уже не актуален. Обновите карточку",
+  busy: "Mac сейчас занят другим одобрением. Попробуйте через минуту",
+  timeout: "Mac не ответил за 60 секунд",
+  not_locked: "Mac не заблокировался. Попробуйте через минуту",
+  helper_missing: "На Mac не установлен root-помощник",
+  error: "Ошибка на Mac",
+};
+
+function readPayload(value: unknown) {
+  const v = typeof value === "object" && value !== null ? value as Record<string, unknown> : {};
+  const text = (key: string) => (typeof v[key] === "string" ? v[key] as string : "");
+  return { cardId: text("cardId") };
+}
+
+function clock(ms: number | null) {
+  return ms ? new Date(ms).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" }) : "";
+}
+
+export function RemoteApproveCard({ interaction, submit, cancel }: PluginPendingInteractionProps) {
+  const rpc = useRpc<typeof remoteApproveContract>();
+  const { cardId } = readPayload(interaction.payload);
+  const field = useRef<HTMLInputElement>(null);
+  const fieldName = useRef("f" + randomToken(8)).current;
+  const [card, setCard] = useState<CardView | null>(null);
+  const [hours, setHours] = useState<2 | 12>(12);
+  const [working, setWorking] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+  const secure = typeof window !== "undefined" && window.isSecureContext && Boolean(globalThis.crypto?.subtle);
+
+  const refresh = useCallback(async () => {
+    const view = await rpc.call("harnessLock.card", { cardId });
+    setCard(view);
+    return view;
+  }, [rpc, cardId]);
+
+  useEffect(() => {
+    refresh().catch(() => setMessage("Карточка недоступна"));
+  }, [refresh]);
+
+  const done = useCallback(() => submit({ cardId, done: true }).catch(() => undefined), [submit, cardId]);
+
+  async function approve() {
+    const input = field.current, view = card;
+    if (!input || !view?.key || working) return;
+    const bytes = new TextEncoder().encode(input.value);
+    input.value = "";
+    let ct: string;
+    try {
+      if (!passwordBytesValid(bytes)) {
+        setMessage("Пароль пустой, длиннее 256 байт или с переводом строки");
+        return;
+      }
+      ct = await encryptForCard(view.key.spki, oaepLabel(cardId, view.requestId, view.key.nonce), bytes);
+    } catch {
+      setMessage("Не удалось зашифровать пароль");
+      return;
+    } finally {
+      bytes.fill(0);
+    }
+    setWorking(true);
+    setMessage("Проверяю на Mac…");
+    try {
+      const result = await rpc.call("harnessLock.attempt", {
+        cardId, requestId: view.requestId, nonce: view.key.nonce, hours, ct,
+      });
+      const left = result.outcome === "wrong_password" && result.attemptsLeft > 0 ? `, осталось ${result.attemptsLeft}` : "";
+      setMessage(OUTCOME_TEXT[result.outcome] + left);
+      if (result.outcome === "approved") {
+        await done();
+        return;
+      }
+      await refresh();
+    } catch {
+      setMessage("Нет связи с Mac");
+      await refresh().catch(() => undefined);
+    } finally {
+      setWorking(false);
+    }
+  }
+
+  async function deny() {
+    if (!card || working) return;
+    setWorking(true);
+    try {
+      await rpc.call("harnessLock.deny", { cardId, requestId: card.requestId });
+      await done();
+    } catch {
+      setMessage("Не удалось отклонить");
+      await refresh().catch(() => undefined);
+    } finally {
+      setWorking(false);
+    }
+  }
+
+  const open = card?.status === "open";
+  const blocked = card?.frozenUntilMs
+    ? `Заморожено до ${clock(card.frozenUntilMs)}`
+    : card?.pausedUntilMs
+    ? `Пауза до ${clock(card.pausedUntilMs)}`
+    : null;
+  const canApprove = secure && open && Boolean(card?.key) && !working;
+
+  return (
+    <div className="flex flex-col gap-3 rounded-lg border border-border bg-card p-4 text-foreground">
+      <div className="flex flex-col gap-1">
+        <div className="text-sm font-semibold">Замок харнесса: открыть этот тред?</div>
+        {card && (
+          <div className="text-sm text-muted-foreground break-words">
+            {card.display.threadTitle && <div>{card.display.threadTitle}</div>}
+            <div>{card.display.tool} · {card.display.summary}</div>
+            <div>До {clock(card.expiresAtMs)}{open && !blocked ? ` · попыток: ${card.attemptsLeft}` : ""}</div>
+          </div>
+        )}
+      </div>
+      {!secure && <div className="text-sm text-destructive">Нужен HTTPS: откройте карточку на nikusha.getbb.app</div>}
+      {open && (
+        <div className="flex flex-col gap-2">
+          <input
+            ref={field}
+            type="password"
+            name={fieldName}
+            id={fieldName}
+            aria-label="Пароль Mac"
+            placeholder="Пароль Mac"
+            autoComplete="off"
+            autoCapitalize="off"
+            autoCorrect="off"
+            spellCheck={false}
+            data-1p-ignore=""
+            data-lpignore="true"
+            data-bwignore=""
+            data-form-type="other"
+            disabled={!canApprove}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                void approve();
+              }
+            }}
+            className="h-10 rounded-md border border-border bg-background px-3 text-base text-foreground"
+          />
+          <div className="flex gap-2" role="radiogroup" aria-label="Срок">
+            {([2, 12] as const).map((h) => (
+              <button
+                key={h}
+                type="button"
+                role="radio"
+                aria-checked={hours === h}
+                onClick={() => setHours(h)}
+                className={"h-9 flex-1 rounded-md border border-border text-sm " +
+                  (hours === h ? "bg-primary text-primary-foreground" : "bg-background text-foreground")}
+              >
+                {h} ч
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+      {(blocked || message) && <div className="text-sm text-muted-foreground">{blocked ?? message}</div>}
+      <div className="flex flex-wrap gap-2">
+        {open && (
+          <button
+            type="button"
+            disabled={!canApprove}
+            onClick={() => void approve()}
+            className="h-9 rounded-md bg-primary px-4 text-sm text-primary-foreground disabled:opacity-50"
+          >
+            Одобрить
+          </button>
+        )}
+        {open && (
+          <button
+            type="button"
+            disabled={working}
+            onClick={() => void deny()}
+            className="h-9 rounded-md border border-border px-4 text-sm text-destructive disabled:opacity-50"
+          >
+            Отклонить
+          </button>
+        )}
+        <button
+          type="button"
+          disabled={working}
+          onClick={() => void (open ? cancel() : done())}
+          className="h-9 rounded-md border border-border px-4 text-sm disabled:opacity-50"
+        >
+          {open ? "Не сейчас" : "Закрыть"}
+        </button>
+      </div>
+    </div>
+  );
+}

@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
 import type { IslandInteraction } from "./interactions.ts";
+import { resolveUnlockHelper, SYSTEM_PATH } from "./helper.ts";
 
 export const HARNESS_REQUEST_PREFIX = "harness-lock:";
 export const DEFAULT_REQUESTS_PATH = join(homedir(), ".bb/harness-lock-requests.json");
@@ -14,6 +15,11 @@ export const DEFAULT_CLI_PATH = "/Users/nika/Code/agent-kit/bin/harness-lock";
 export const REQUEST_TTL_MS = 30 * 60 * 1000;
 
 const thread = z.string().regex(/^thr_[a-z0-9]+$/);
+// The hook writes `harness-lock:<root>:<Date.now()>`; the root helper accepts at most 16 digits.
+const REQUEST_ID = /^harness-lock:(thr_[a-z0-9]+):\d{1,16}$/;
+export function isRequestOf(threadId: string, requestId: unknown): requestId is string {
+  return typeof requestId === "string" && REQUEST_ID.exec(requestId)?.[1] === threadId;
+}
 const request = z.object({
   id: z.string().max(256),
   threadId: thread,
@@ -29,7 +35,10 @@ export interface HarnessPaths {
 }
 export interface HarnessDeps extends HarnessPaths {
   cliPath?: string;
-  runAdmin?: (threadId: string, cliPath: string) => Promise<void>;
+  /** The installed root helper or null; tests pin it, production checks /usr/local/libexec. */
+  resolveHelper?: () => string | null;
+  /** Runs the admin prompt. `program` is the helper or the CLI fallback, `script` the AppleScript. */
+  runAdmin?: (threadId: string, program: string, script: string) => Promise<void>;
 }
 
 type Document = Record<string, unknown>;
@@ -163,16 +172,29 @@ function replaceRequests(requestsPath: string, doc: Document) {
 }
 
 const execute = promisify(execFile);
-async function authorize(threadId: string, cliPath: string) {
-  const script = `do shell script "${cliPath} unlock ${threadId} --hours 12 --reason 'BB Island'" with administrator privileges`;
-  await execute("osascript", ["-e", script], { timeout: 90_000 });
+const SAFE_PATH = /^\/[a-zA-Z0-9_./-]+$/;
+/**
+ * The Touch ID card's AppleScript. Both commands start from an empty environment, so nothing
+ * from BB's process (DEVELOPER_DIR steers the /usr/bin/python3 shim) reaches the root process.
+ * The root helper is preferred; without it the card falls back to today's CLI unchanged.
+ */
+export function adminScript(threadId: string, program: string, helper: boolean, requestId?: string) {
+  if (!thread.safeParse(threadId).success || !SAFE_PATH.test(program)) throw Error("Invalid Harness Lock command.");
+  if (helper && !isRequestOf(threadId, requestId)) throw Error("Invalid Harness Lock request ID.");
+  const command = helper
+    ? `${program} unlock ${threadId} --request ${requestId} --hours 12 --via touch-id`
+    : `${program} unlock ${threadId} --hours 12 --reason 'BB Island'`;
+  return `do shell script "/usr/bin/env -i PATH=${SYSTEM_PATH} ${command}" with administrator privileges`;
+}
+async function authorize(_threadId: string, _program: string, script: string) {
+  await execute("/usr/bin/osascript", ["-e", script], { timeout: 90_000, env: { PATH: SYSTEM_PATH } });
 }
 
 function validateThread(threadId: string) {
   if (!thread.safeParse(threadId).success) throw Error("Invalid Harness Lock thread ID.");
 }
 
-async function dismissHarnessRequestWithRetry(
+export async function dismissHarnessRequestWithRetry(
   threadId: string,
   requestsPath = DEFAULT_REQUESTS_PATH,
   expectedId?: string,
@@ -190,13 +212,16 @@ async function dismissHarnessRequestWithRetry(
 
 export async function unlockHarnessThread(
   threadId: string,
-  { cliPath = DEFAULT_CLI_PATH, requestsPath, runAdmin = authorize }: HarnessDeps = {},
+  { cliPath = DEFAULT_CLI_PATH, requestsPath, runAdmin = authorize, resolveHelper = resolveUnlockHelper }: HarnessDeps = {},
   expectedId?: string,
 ) {
   validateThread(threadId);
-  if (typeof cliPath !== "string" || !/^\/[a-zA-Z0-9_./-]+$/.test(cliPath)) throw Error("Invalid Harness Lock CLI path.");
+  const helper = resolveHelper();
+  const program = helper ?? cliPath;
+  if (typeof program !== "string" || !SAFE_PATH.test(program)) throw Error("Invalid Harness Lock CLI path.");
+  const script = adminScript(threadId, program, helper !== null, expectedId);
   try {
-    await runAdmin(threadId, cliPath);
+    await runAdmin(threadId, program, script);
   } catch (cause) {
     throw Error("Harness Lock authorization was cancelled or failed. Please try again.", { cause });
   }
@@ -208,7 +233,8 @@ export async function unlockHarnessThread(
   }
 }
 
-const authorizing = new Set<string>();
+/** Threads whose unlock is being authorized, by Touch ID or by the remote card; shared by both. */
+export const authorizing = new Set<string>();
 const decision = z.strictObject({
   action: z.literal("decision"),
   optionId: z.enum(["allow_once", "allow_for_session", "deny"]),

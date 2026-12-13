@@ -5,6 +5,7 @@ import { registerHttp } from "./lib/http.ts";
 import { NativeService } from "./lib/native-service.ts";
 import { Revisions } from "./lib/revisions.ts";
 import type { IslandSnapshot } from "./lib/contract.ts";
+import { createRemoteApprove, remoteApproveContract } from "./lib/remote-approve.ts";
 
 export default async function island(bb: BbPluginApi) {
   const handle = defineSettings(bb);
@@ -14,6 +15,9 @@ export default async function island(bb: BbPluginApi) {
   const changed = () => revisions.bump();
   const tracker = createTracker(bb, current, changed);
   const native = new NativeService(bb);
+  // Remote Harness Lock approval: a password card in BB web when Nika is away from the Mac.
+  const remote = createRemoteApprove({ bb, mode: () => settings.remoteApproval });
+  bb.rpc.register(remoteApproveContract, remote.rpc);
   let lastClientSeenAtMs: number | null = null;
   let lastClientRevision: number | null = null;
   let lastClientTransport: string | null = null;
@@ -31,6 +35,7 @@ export default async function island(bb: BbPluginApi) {
     if (!valid.success) return;
     settings = valid.data;
     changed();
+    if (next.remoteApproval !== prev.remoteApproval) void remote.sync();
     if (next.nativeEnabled !== prev.nativeEnabled) {
       void native.control(next.nativeEnabled ? "start" : "stop").catch(() => {});
     }
@@ -68,7 +73,16 @@ export default async function island(bb: BbPluginApi) {
       }
     },
   });
+  bb.background.service("remote-approve", {
+    async start(signal) {
+      if (signal.aborted) return;
+      await remote.start();
+      await new Promise<void>((done) => signal.addEventListener("abort", () => done(), { once: true }));
+      remote.stop();
+    },
+  });
   bb.onDispose(() => {
+    remote.stop();
     revisions.close();
     tracker.stop();
   });

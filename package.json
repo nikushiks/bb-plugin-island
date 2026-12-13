@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-island",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Native macOS camera notch companion for BB threads, approvals, questions, and plan reviews.",
   "license": "MIT",
   "type": "module",
@@ -31,6 +31,7 @@
       "icon": "PanelTop"
     },
     "server": "./server.ts",
+    "app": "./app.tsx",
     "skills": [
       "./skills/bb-island"
     ]

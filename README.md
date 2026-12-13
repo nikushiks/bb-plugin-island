@@ -20,11 +20,16 @@ bb island status --json
 
 BB compiles the Swift 6 helper into its plugin data directory, ad-hoc signs the bundle and launches it as a menu bar accessory. Subsequent starts reuse the build when its source fingerprint matches. The plugin registers backend HTTP, lifecycle, settings and CLI surfaces. Its native UI uses AppKit, SwiftUI and AVFoundation.
 
+## Harness Lock
+
+Blocked threads get a Touch ID notch card. With `remoteApproval` set to `away` or `always`, the blocked thread also gets a password card in BB web for when you are away from the Mac; the password is encrypted in the browser and reaches only `sudo`'s stdin on the Mac. Both run the root helper from `agent-kit/root` once it is installed. Details, limits and settings: [the operator guide](skills/bb-island/SKILL.md).
+
 ## Development
 
 ```sh
 npx tsc --noEmit
-node --test --test-concurrency=2 tests/logic.test.mjs tests/interactions.test.mjs tests/http.test.mjs
+node --test --test-concurrency=2 tests/logic.test.mjs tests/interactions.test.mjs tests/http.test.mjs tests/harness-lock.test.mjs
+node --test --test-concurrency=2 tests/remote-approve.test.mjs tests/sudo-runner.test.mjs tests/leak.test.mjs
 native/build.sh
 ```
 

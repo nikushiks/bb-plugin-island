@@ -18,10 +18,13 @@
     },
     "noEmit": true,
     "skipLibCheck": false,
-    "allowImportingTsExtensions": true
+    "allowImportingTsExtensions": true,
+    "jsx": "react-jsx"
   },
   "include": [
     "lib",
-    "server.ts"
+    "server.ts",
+    "app.tsx",
+    "app"
   ]
 }

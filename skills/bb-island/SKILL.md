@@ -22,3 +22,21 @@ Open the gear, the menu bar Settings item, or BB's plugin configuration. Display
 ## Local connection
 
 BB's SDK supplies the plugin token in memory. The service passes it through the child's stdin. The accessory app uses a loopback HTTP session with the token in a header, accepts revision updates through SSE and uses long polling during recovery. The global hotkey uses Carbon. Read diagnostics without retrieving or printing the token. Actions affecting a BB thread require a user gesture in the panel or a deliberately authenticated API call.
+
+## Harness Lock: Touch ID at the Mac, password card away from it
+
+A thread blocked by the Harness Lock shows an orange notch card; **Unlock 12h** asks for Touch ID. When `/usr/local/libexec/zinit-harness-lock` is installed (root:wheel, the whole path root-owned, sha256 equal to `HELPER_SHA256` in `lib/helper.ts`), the card runs that root helper with `--request <id> --via touch-id` from an empty environment. Without it, it runs `agent-kit/bin/harness-lock` exactly as before. Nika installs the helper once with `agent-kit/root/install-helper` (see `agent-kit/root/README.md`).
+
+The setting `remoteApproval` (BB plugin configuration only; the notch helper cannot change it) adds a password card for when Nika is away:
+
+- `off` (default): notch only. Keep it off until the Harness Lock also protects BB plugin code, `~/.bb/bb.db`, `/Applications/bb.app` and the `bb plugin config|token|install…` commands (B1 in the design).
+- `away`: a card opens on the blocked root thread when the screen is locked, or when the notch card has waited 2 minutes.
+- `always`: a card opens at once.
+
+The card is a BB form in the thread's composer (web, desktop, the bb app). BB's own push for the form names the tool and target; a hidden thread, or one already read on another device, gets one explicit push unless it is muted. Nika types the Mac password, picks 2 h or 12 h and taps **Одобрить**; **Отклонить** drops the request like the notch's Deny; **Не сейчас** closes only the card.
+
+The browser encrypts the password with a one-use RSA-OAEP key the plugin made for this card (label card|request|nonce); only ciphertext travels. The plugin decrypts it to bytes, refuses anything empty, over 256 bytes or with a newline, locks the screen if needed (`pmset displaysleepnow`, at most once a minute), and writes it once to the stdin of `/usr/bin/sudo -S -k -p "" -- <helper> unlock <root> --request <id> --hours <h> --via password` with a 60 s limit. The thread and request always come from the card, never from the caller. The password path never uses the CLI fallback (`helper_missing`).
+
+Limits: one card per request id (at most one new card per root thread every 2 minutes), 30 minutes per request, 3 wrong passwords freeze a request for 10 minutes, 6 wrong in an hour pause every card and push one warning. Counters live in plugin kv and in memory (whichever is higher wins), so a reload or a kv edit does not reset them. Plugins may not call `harnessLock.*`.
+
+Diagnostics: the plugin log has `remote_card opened <card>`, `remote_attempt <outcome> <card>` and `remote_deny <card>`, never input. The root helper audits each grant to `/var/log/zinit-harness-lock.log`.
