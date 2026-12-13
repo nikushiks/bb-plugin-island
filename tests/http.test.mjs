@@ -68,6 +68,8 @@ test("invalid or remote writes do not reach the SDK", async () => {
       ["settings", { x: 1 }],
       ["settings", { toastSeconds: -1 }],
       ["settings", { hoverDelayMs: 1 }],
+      // The notch helper's route can never switch the remote password card on.
+      ["settings", { remoteApproval: "always" }],
       ["settings", {}],
       ["open", { threadId: "t", surprise: true }],
     ]

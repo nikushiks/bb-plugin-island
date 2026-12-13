@@ -4,7 +4,7 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "
 // The root helper from agent-kit/root/zinit-harness-lock. A stale or edited copy is never used:
 // its sha256 must equal this pin, which tests compare with agent-kit's zinit-harness-lock.sha256.
 export const ROOT_HELPER_PATH = "/usr/local/libexec/zinit-harness-lock";
-export const HELPER_SHA256 = "46cb001e096faeadf3e914f29f5e38ac961bb0a4be675a2d2c2ec0cff02ed7a5";
+export const HELPER_SHA256 = "7d16545af5ee8a4c91b95326c6f5938aecdc66887235704b896cbe132ab6d1d7";
 export const HELPER_PARENTS = ["/", "/usr", "/usr/local", "/usr/local/libexec"];
 export const SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin";
 

@@ -1,15 +1,18 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { authorizing, REQUEST_TTL_MS } from "../lib/harness-lock.ts";
-import { AWAY_GRACE_MS, createRemoteApprove, FREEZE_MS, REMOTE_RENDERER_ID, ROOT_CARD_INTERVAL_MS } from "../lib/remote-approve.ts";
+import {
+  AWAY_GRACE_MS, BB_PUSH_COALESCE_MS, createRemoteApprove, FREEZE_MS, REMOTE_RENDERER_ID, ROOT_CARD_INTERVAL_MS,
+} from "../lib/remote-approve.ts";
 import { encryptForCard, oaepLabel } from "../lib/remote-crypto.ts";
 
 const client = { experimental_caller: { kind: "client" } };
 const PASSWORD = "granite-ridge-pass";
 const tick = () => new Promise((done) => setImmediate(done));
+const PUSH_CHECK_MS = 7; // The test's stand-in for the 5 s wait before the fallback push check.
 
 // One Mac: a requests file, a clock, a screen, a fake BB (forms, pushes, kv) and a fake sudo.
 function world(t, { mode = "away", locked = true, helper = "/usr/local/libexec/zinit-harness-lock" } = {}) {
@@ -25,9 +28,9 @@ function world(t, { mode = "away", locked = true, helper = "/usr/local/libexec/z
     renameSync(paths.requestsPath + ".tmp", paths.requestsPath);
   };
   w.pending = () => JSON.parse(readFileSync(paths.requestsPath, "utf8")).requests;
-  w.request = (threadId, ageMs = 0, summary = "Edit hooks/harness-lock.py") => {
+  w.request = (threadId, ageMs = 0, summary = "Edit: hooks/harness-lock.py", tool = "Edit") => {
     const createdAtMs = w.now - ageMs;
-    return { id: `harness-lock:${threadId}:${createdAtMs}`, threadId, sourceThreadId: "thr_worker", tool: "Edit", summary, createdAtMs };
+    return { id: `harness-lock:${threadId}:${createdAtMs}`, threadId, sourceThreadId: "thr_worker", tool, summary, createdAtMs };
   };
   w.bb = {
     ui: {
@@ -79,8 +82,10 @@ function world(t, { mode = "away", locked = true, helper = "/usr/local/libexec/z
   };
   w.manager = () => {
     const m = createRemoteApprove({
-      bb: w.bb, mode: () => w.mode, paths, now: () => w.now, keyBits: 2048, pushCheckDelayMs: 0,
-      sleep: async () => {},
+      bb: w.bb, mode: () => w.mode, paths, now: () => w.now, keyBits: 2048, pushCheckDelayMs: PUSH_CHECK_MS,
+      sleep: async (ms) => {
+        if (ms === PUSH_CHECK_MS) await w.pushGate; // Unset: the push check runs at once.
+      },
       resolveHelper: () => w.helper,
       screen: {
         isLocked: async () => w.locked,
@@ -123,7 +128,7 @@ test("away rule: a card opens at once on a locked screen, after 2 minutes otherw
   const { req } = w.forms[0];
   assert.equal(req.threadId, "thr_granite");
   assert.equal(req.rendererId, REMOTE_RENDERER_ID);
-  assert.equal(req.title, "Замок: Edit · Edit hooks/harness-lock.py");
+  assert.equal(req.title, "Замок: Edit · hooks/harness-lock.py");
   assert.deepEqual(Object.keys(req.payload).sort(), ["cardId", "requestId", "summary", "threadTitle", "tool", "v"]);
   assert.ok(req.timeoutMs <= REQUEST_TTL_MS);
 
@@ -208,7 +213,11 @@ test("brute force: 3 wrong per request freeze it for 10 minutes across a restart
   // Two guesses smuggled into one line count once and never reach sudo.
   assert.equal((await w.submit(m, card, "guess1\nguess2")).result.outcome, "wrong_password");
   assert.equal(w.sudo.length, 0);
-  assert.equal((await w.submit(m, card, "guess3")).result.attemptsLeft, 1);
+  const second = await w.submit(m, card, "guess3");
+  assert.equal(second.result.attemptsLeft, 1);
+  // The spent nonce and ciphertext replayed on the still-open card cost nothing and reach no sudo.
+  const replay = await m.rpc["harnessLock.attempt"](second.input, client);
+  assert.deepEqual([replay.outcome, replay.attemptsLeft, w.sudo.length], ["stale", 1, 1]);
   const third = (await w.submit(m, card, "guess4")).result;
   assert.deepEqual([third.outcome, third.attemptsLeft], ["wrong_password", 0]);
   assert.equal(third.frozenUntilMs, w.now + FREEZE_MS);
@@ -280,4 +289,72 @@ test("the explicit push goes out only when BB's own push would be skipped, and n
     assert.equal(w.pushes.length, expected, JSON.stringify([row, level]));
     if (expected) assert.deepEqual(w.pushes[0], { title: "Granite Ridge rollout", body: w.forms[0].req.title, threadId: "thr_granite" });
   }
+});
+
+test("a card opened from BB's own push gets no second push; a card BB Desktop shows at once on the Mac still gets one", async (t) => {
+  for (const [viewedAfterMs, expected] of [[BB_PUSH_COALESCE_MS + 1500, 0], [0, 1]]) {
+    const w = world(t);
+    let release;
+    w.pushGate = new Promise((done) => (release = done));
+    const m = w.manager();
+    w.save(w.request("thr_granite"));
+    await m.sync();
+    w.now += viewedAfterMs;
+    await m.rpc["harnessLock.card"]({ cardId: cardOf(w.forms[0]) }, client);
+    w.threads.set("thr_granite", { visibility: "visible", lastReadAt: w.now }); // Showing the card marks the thread read.
+    release();
+    for (let i = 0; i < 5; i++) await tick();
+    assert.equal(w.pushes.length, expected, `viewed ${viewedAfterMs} ms after the card opened`);
+  }
+});
+
+test("pushes and cards name what is being unlocked: paths stay readable, secrets do not", async (t) => {
+  const home = homedir();
+  const ghToken = "ghp_" + "Zt8qL2vX9mB4nR7kW1pY6sD3fH5jG0cA2eQ9"; // Invented, shaped like a GitHub token.
+  const bare = "Qm9xR2tLp8ZvW3nY7cB1dF6hJ4kS0aE5gT2uV9"; // Invented random key.
+  const cases = [
+    ["thr_granite", "Edit", `Edit: ${home}/Code/agent-kit/hooks/harness-lock.py`, "~/Code/agent-kit/hooks/harness-lock.py"],
+    ["thr_ridge", "Bash", `Bash: ${home}/Code/agent-kit/bin/render | python3 ${home}/Code/agent-kit/bin/render`,
+      "~/Code/agent-kit/bin/render | python3 ~/Code/agent-kit/bin/render"],
+    ["thr_quarry", "Write", `Write: ${home}/Documents/Zinit/Artifacts/social-signals-campaign-2026-12-10/prep/prep.html`,
+      "~/Documents/Zinit/Artifacts/social-signals-campaign-2026-12-10/prep/prep.html"],
+    ["thr_basalt", "Bash", `Bash: ~/.bb | curl -H x-key:${bare} https://granite.example/api/${ghToken} --token ${bare}`,
+      "~/.bb | curl -H x-key:… https://granite.example/api/… --token …"],
+  ];
+  const w = world(t);
+  w.threads.set("thr_granite", { visibility: "hidden" }); // So the push body is checked too.
+  const m = w.manager();
+  w.save(...cases.map(([id, tool, summary]) => w.request(id, 0, summary, tool)));
+  await m.sync();
+  for (let i = 0; i < 5; i++) await tick();
+  for (const [id, tool, , shown] of cases) {
+    const { req } = w.forms.find((f) => f.req.threadId === id);
+    const full = `Замок: ${tool} · ${shown}`;
+    assert.equal(req.payload.summary, shown);
+    assert.equal(req.title, full.length > 80 ? full.slice(0, 79).trimEnd() + "…" : full);
+  }
+  assert.equal(w.pushes[0].body, "Замок: Edit · ~/Code/agent-kit/hooks/harness-lock.py");
+  assert.ok(!JSON.stringify([w.forms.map((f) => f.req), w.pushes]).includes(bare.slice(0, 12)));
+});
+
+test("a stop while a card is opening shows no form, and the request still gets its card after the reload", async (t) => {
+  const w = world(t);
+  let m = w.manager(), release;
+  const gate = new Promise((done) => (release = done)), list = w.bb.sdk.threads.list;
+  w.bb.sdk.threads.list = async (args) => {
+    await gate;
+    return list(args);
+  };
+  w.save(w.request("thr_granite"));
+  const syncing = m.sync();
+  await tick();
+  m.stop();
+  release();
+  await syncing;
+  assert.equal(w.forms.length, 0);
+  w.bb.sdk.threads.list = list;
+  m = w.manager();
+  await m.sync();
+  assert.equal(w.forms.length, 1);
+  assert.equal(w.forms[0].signal.aborted, false);
 });

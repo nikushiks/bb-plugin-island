@@ -15,7 +15,7 @@ const OUTCOME_TEXT: Record<AttemptView["outcome"], string> = {
   frozen: "Слишком много неверных паролей. Карточка заморожена на 10 минут",
   paused: "6 неверных паролей за час. Все карточки на паузе",
   expired: "Запрос истёк",
-  stale: "Запрос уже не актуален. Обновите карточку",
+  stale: "Запрос уже не актуален",
   busy: "Mac сейчас занят другим одобрением. Попробуйте через минуту",
   timeout: "Mac не ответил за 60 секунд",
   not_locked: "Mac не заблокировался. Попробуйте через минуту",
@@ -42,17 +42,31 @@ export function RemoteApproveCard({ interaction, submit, cancel }: PluginPending
   const [hours, setHours] = useState<2 | 12>(12);
   const [working, setWorking] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
   const secure = typeof window !== "undefined" && window.isSecureContext && Boolean(globalThis.crypto?.subtle);
 
   const refresh = useCallback(async () => {
     const view = await rpc.call("harnessLock.card", { cardId });
     setCard(view);
+    setLoadFailed(false);
     return view;
   }, [rpc, cardId]);
-
-  useEffect(() => {
-    refresh().catch(() => setMessage("Карточка недоступна"));
+  const reload = useCallback(() => {
+    refresh().then(() => setMessage(null), () => {
+      setLoadFailed(true);
+      setMessage("Карточка недоступна");
+    });
   }, [refresh]);
+
+  useEffect(reload, [reload]);
+
+  // A freeze or pause ends on the Mac's clock; ask again then, so the field opens by itself.
+  const blockedUntil = card?.status === "open" ? card.frozenUntilMs ?? card.pausedUntilMs : null;
+  useEffect(() => {
+    if (!blockedUntil) return;
+    const timer = setTimeout(reload, Math.max(5_000, blockedUntil - Date.now() + 1_000));
+    return () => clearTimeout(timer);
+  }, [blockedUntil, card, reload]);
 
   const done = useCallback(() => submit({ cardId, done: true }).catch(() => undefined), [submit, cardId]);
 
@@ -86,7 +100,9 @@ export function RemoteApproveCard({ interaction, submit, cancel }: PluginPending
         await done();
         return;
       }
-      await refresh();
+      const next = await refresh();
+      // Another device took a fresh key for this card: the card is still open with that key.
+      if (result.outcome === "stale" && next.status === "open") setMessage("Карточка обновилась, введите пароль ещё раз");
     } catch {
       setMessage("Нет связи с Mac");
       await refresh().catch(() => undefined);
@@ -195,14 +211,29 @@ export function RemoteApproveCard({ interaction, submit, cancel }: PluginPending
             Отклонить
           </button>
         )}
-        <button
-          type="button"
-          disabled={working}
-          onClick={() => void (open ? cancel() : done())}
-          className="h-9 rounded-md border border-border px-4 text-sm disabled:opacity-50"
-        >
-          {open ? "Не сейчас" : "Закрыть"}
-        </button>
+        {card === null
+          ? (
+            // Until the Mac answers there is nothing to close: closing would end a live card for good.
+            <button
+              type="button"
+              disabled={!loadFailed}
+              onClick={reload}
+              className="h-9 rounded-md border border-border px-4 text-sm disabled:opacity-50"
+            >
+              {loadFailed ? "Обновить" : "Загрузка…"}
+            </button>
+          )
+          : (
+            // Cancel ends the card for good; the request still waits for Touch ID at the Mac.
+            <button
+              type="button"
+              disabled={working}
+              onClick={() => void (open ? cancel() : done())}
+              className="h-9 rounded-md border border-border px-4 text-sm disabled:opacity-50"
+            >
+              {open ? "Закрыть карточку" : "Закрыть"}
+            </button>
+          )}
       </div>
     </div>
   );

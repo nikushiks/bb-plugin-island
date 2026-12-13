@@ -1,5 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 import { type FSWatcher, watch } from "node:fs";
+import { homedir } from "node:os";
 import { basename, dirname } from "node:path";
 import {
   type BbPluginApi,
@@ -13,6 +14,7 @@ import {
   DEFAULT_REQUESTS_PATH,
   dismissHarnessRequestWithRetry,
   type HarnessLockRequest,
+  isRequestOf,
   type HarnessPaths,
   readPendingHarnessRequests,
   REQUEST_TTL_MS,
@@ -40,6 +42,8 @@ export const GLOBAL_WINDOW_MS = 3600_000;
 export const SCREEN_LOCK_INTERVAL_MS = 60_000;
 export const CLOSE_AFTER_FINAL_MS = 15_000;
 export const MIN_CARD_LIFE_MS = 60_000;
+/** push-notifications flushes its own interaction.pending push this long after the event. */
+export const BB_PUSH_COALESCE_MS = 2_000;
 const LIMITS_KEY = "remote-approve/limits";
 
 export type RemoteMode = "off" | "away" | "always";
@@ -138,18 +142,57 @@ function prune(limits: Limits, now: number) {
   for (const [k, r] of Object.entries(limits.requests)) if (r.atMs < keep && r.frozenUntilMs < now) delete limits.requests[k];
 }
 
-/** One line for a push or a card: no control characters, likely secrets redacted, capped. */
+// Token shapes that are secrets whatever they look like.
+const SECRET_PREFIX = /^(?:gh[pousr]_|github_pat_|glpat-|xox[abprs]-|AKIA|ASIA|AIza|eyJ|sk-ant-|sk-proj-|[sr]k_(?:live|test)_)/;
+/**
+ * A random token flips between lower case, upper case and digits about every other character;
+ * paths, kebab-case names, dates and camelCase words almost never do. A capital followed by lower
+ * case (a word start) does not count, and any other character starts a new run.
+ */
+function looksRandom(text: string) {
+  let flips = 0, chars = 0, prev = -1;
+  for (const ch of text) {
+    const kind = ch >= "0" && ch <= "9" ? 0 : ch >= "a" && ch <= "z" ? 1 : ch >= "A" && ch <= "Z" ? 2 : -1;
+    if (kind < 0) {
+      prev = -1;
+      continue;
+    }
+    chars++;
+    if (prev >= 0 && kind !== prev && !(prev === 2 && kind === 1)) flips++;
+    prev = kind;
+  }
+  return chars >= 16 && flips / chars >= 0.2;
+}
+const secretLike = (text: string) => SECRET_PREFIX.test(text) || looksRandom(text);
+// A secret inside a path loses only its own segment; a run that is one token (base64 may hold "/") goes whole.
+function redactTokens(text: string) {
+  return text.replace(/[A-Za-z0-9+/=_-]{20,}/g, (run) => {
+    const pieces = run.split("/"), secret = (piece: string) => piece.length >= 20 && secretLike(piece);
+    if (pieces.some(secret)) return pieces.map((piece) => (secret(piece) ? "…" : piece)).join("/");
+    return run.length >= 32 && secretLike(run) ? "…" : run;
+  });
+}
+
+/** One line for a push or a card: no control characters, likely secrets redacted, paths kept, capped. */
 export function sanitize(text: string, max: number) {
-  const clean = text
-    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ")
-    .replace(/\b(token|secret|passw(?:or)?d|api[_-]?key|authorization|bearer|cookie)\b(\s*[=:]\s*|\s+)\S+/gi, "$1$2…")
-    .replace(/[A-Za-z0-9+/_=-]{32,}/g, "…")
+  const clean = redactTokens(
+    text
+      .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ")
+      .replace(/\b(token|secret|passw(?:or)?d|api[_-]?key|authorization|bearer|cookie)\b(\s*[=:]\s*|\s+)\S+/gi, "$1$2…"),
+  )
     .replace(/\s+/g, " ")
     .trim();
   return clean.length > max ? clean.slice(0, max - 1).trimEnd() + "…" : clean;
 }
+const HOME = homedir();
+/** What the request touches: the hook writes `<tool>: <target>`, and the card already names the tool. */
+export function targetText(req: Pick<HarnessLockRequest, "tool" | "summary">) {
+  const prefix = `${req.tool}: `;
+  const text = req.summary.startsWith(prefix) ? req.summary.slice(prefix.length) : req.summary;
+  return HOME.length > 1 ? text.split(HOME + "/").join("~/") : text;
+}
 export function formTitle(req: Pick<HarnessLockRequest, "tool" | "summary">) {
-  return sanitize(`Замок: ${req.tool} · ${req.summary}`, 80);
+  return sanitize(`Замок: ${req.tool} · ${targetText(req)}`, 80);
 }
 
 interface Card {
@@ -158,6 +201,8 @@ interface Card {
   requestId: string;
   display: z.infer<typeof display>;
   openedAtMs: number;
+  /** First harnessLock.card call: when some client first showed this card. */
+  viewedAtMs: number | null;
   expiresAtMs: number;
   abort: AbortController;
   key: { privateKey: CryptoKey; spki: string; nonce: string } | null;
@@ -208,7 +253,7 @@ export function createRemoteApprove(deps: RemoteDeps) {
   const cards = new Map<string, Card>(), openByRoot = new Map<string, Card>();
   const limits = emptyLimits();
   const timers = new Set<NodeJS.Timeout>();
-  let inFlight = false, lastScreenLockAt = -Infinity, syncing: Promise<void> | null = null, again = false;
+  let inFlight: Card | null = null, lastScreenLockAt = -Infinity, syncing: Promise<void> | null = null, again = false;
   let watcher: FSWatcher | undefined, interval: NodeJS.Timeout | undefined, stopped = false;
 
   const later = (fn: () => void, ms: number) => {
@@ -273,10 +318,14 @@ export function createRemoteApprove(deps: RemoteDeps) {
     const at = now(), row = limits.requests[card.requestId] ?? { wrong: 0, frozenUntilMs: 0, atMs: 0 };
     row.wrong++;
     row.atMs = at;
-    if (row.wrong % PER_CARD_LIMIT === 0) row.frozenUntilMs = at + FREEZE_MS;
+    if (row.wrong % PER_CARD_LIMIT === 0) {
+      row.frozenUntilMs = at + FREEZE_MS;
+      retire(card);
+    }
     limits.requests[card.requestId] = row;
     limits.wrong.push(`${at}.${randomToken(6)}`);
     const pause = pausedUntil(at);
+    if (pause !== null) for (const c of cards.values()) retire(c);
     const warn = pause !== null && limits.pauseWarnedUntil < pause;
     if (warn) limits.pauseWarnedUntil = pause;
     await saveLimits();
@@ -289,18 +338,24 @@ export function createRemoteApprove(deps: RemoteDeps) {
     try {
       const rows = await bb.sdk.threads.list({ threadIds: [id], includeHidden: true, archived: false, limit: 1 });
       const row = rows.find((r) => r.id === id);
-      return row ? { title: sanitize(row.title ?? "", 80), row } : { title: "", row: null };
+      // A new thread has no title yet; BB shows its fallback title, and so do we.
+      return row ? { title: sanitize(row.title || row.titleFallback || "", 80), row } : { title: "", row: null };
     } catch {
       return { title: "", row: null };
     }
   }
   // The push plugin pushes on interaction.pending by itself, except for hidden threads and threads
   // already read (BB Desktop left open on it). Then one explicit push goes out, unless muted.
+  // A card first shown after BB's own push went out was opened from that push (or the user is on
+  // it already): the thread reads as read now, but a second push would only repeat the first.
+  // A card shown at once is BB Desktop rendering it on the Mac, which is exactly the case to push.
+  const viewedAfterBbPush = (card: Card) =>
+    card.viewedAtMs !== null && card.viewedAtMs >= card.openedAtMs + BB_PUSH_COALESCE_MS;
   async function fallbackPush(card: Card, title: string) {
     await sleep(deps.pushCheckDelayMs ?? 5_000);
-    if (card.status !== "open" || limits.pushed[card.requestId]) return;
+    if (stopped || card.status !== "open" || limits.pushed[card.requestId] || viewedAfterBbPush(card)) return;
     const { title: threadName, row } = await threadTitle(card.root);
-    if (!row) return;
+    if (!row || stopped || card.status !== "open" || viewedAfterBbPush(card)) return;
     const hidden = row.visibility !== "visible", read = (row.lastReadAt ?? 0) >= card.openedAtMs;
     if (!hidden && !read) return;
     try {
@@ -312,17 +367,21 @@ export function createRemoteApprove(deps: RemoteDeps) {
     } catch {
       return; // Without the level we cannot respect a mute, so we stay quiet.
     }
+    if (stopped || card.status !== "open" || limits.pushed[card.requestId]) return;
     limits.pushed[card.requestId] = now();
     await saveLimits();
     await send({ title: threadName || "BB", body: title, threadId: card.root });
   }
   async function open(req: HarnessLockRequest) {
+    const threadName = (await threadTitle(req.threadId)).title;
+    if (stopped || openByRoot.has(req.threadId)) return;
     const at = now(), card: Card = {
       cardId: randomToken(16),
       root: req.threadId,
       requestId: req.id,
-      display: { threadTitle: "", tool: sanitize(req.tool, 60), summary: sanitize(req.summary, 200) },
+      display: { threadTitle: threadName, tool: sanitize(req.tool, 60), summary: sanitize(targetText(req), 200) },
       openedAtMs: at,
+      viewedAtMs: null,
       expiresAtMs: req.createdAtMs + REQUEST_TTL_MS,
       abort: new AbortController(),
       key: null,
@@ -332,10 +391,18 @@ export function createRemoteApprove(deps: RemoteDeps) {
     };
     limits.carded[req.id] = at;
     limits.lastCardAt[req.threadId] = at;
-    await saveLimits();
     cards.set(card.cardId, card);
     openByRoot.set(card.root, card);
-    card.display.threadTitle = (await threadTitle(card.root)).title;
+    await saveLimits();
+    if (stopped || card.status !== "open") {
+      // stop() ran while the counters were saving: no form was shown, so the request stays cardable.
+      cards.delete(card.cardId);
+      if (openByRoot.get(card.root) === card) openByRoot.delete(card.root);
+      delete limits.carded[req.id];
+      delete limits.lastCardAt[req.threadId];
+      void saveLimits();
+      return;
+    }
     const title = formTitle(req);
     bb.log.info(`remote_card opened ${card.cardId}`);
     void bb.ui.requestInput({
@@ -365,14 +432,19 @@ export function createRemoteApprove(deps: RemoteDeps) {
     }
     if (mode === "off" || !pending.size || !resolveHelper()) return;
     await loadLimits();
+    if (stopped) return;
     let locked: boolean | null | undefined;
     for (const req of pending.values()) {
+      if (stopped) return;
       const at = now();
+      // The helper refuses any other id shape, so a card for it could never approve.
+      if (!isRequestOf(req.threadId, req.id)) continue;
       if (limits.carded[req.id] || openByRoot.has(req.threadId)) continue;
       if (req.createdAtMs + REQUEST_TTL_MS - at < MIN_CARD_LIFE_MS) continue;
       if (at - (limits.lastCardAt[req.threadId] ?? -Infinity) < ROOT_CARD_INTERVAL_MS) continue;
       if (mode === "away" && at - req.createdAtMs < AWAY_GRACE_MS) {
         locked ??= await screen.isLocked();
+        if (stopped) return;
         if (locked !== true) continue;
       }
       await open(req);
@@ -437,9 +509,11 @@ export function createRemoteApprove(deps: RemoteDeps) {
   async function card({ cardId }: { cardId: string }, ctx: { experimental_caller: ExperimentalPluginRpcCaller }): Promise<CardView> {
     rejectPlugins(ctx.experimental_caller);
     const c = find(cardId);
+    c.viewedAtMs ??= now();
     await loadLimits();
     const limit = limitView(c);
-    if (c.status === "open" && !limit.frozenUntilMs && !limit.pausedUntilMs) await ensureKey(c);
+    // While this card's own attempt runs, its spent key stays spent: no fresh key until it answers.
+    if (c.status === "open" && !limit.frozenUntilMs && !limit.pausedUntilMs && inFlight !== c) await ensureKey(c);
     const key = c.status === "open" && c.key && !limit.frozenUntilMs && !limit.pausedUntilMs
       ? { spki: c.key.spki, nonce: c.key.nonce }
       : null;
@@ -469,7 +543,7 @@ export function createRemoteApprove(deps: RemoteDeps) {
     if (!helper) return reply("helper_missing");
     const key = c.key;
     if (!key || !sameText(key.nonce, input.nonce)) return reply("stale");
-    inFlight = true;
+    inFlight = c;
     authorizing.add(c.root);
     retire(c); // The nonce and key are spent before anything else happens.
     let password: Uint8Array | null = null;
@@ -500,7 +574,7 @@ export function createRemoteApprove(deps: RemoteDeps) {
       return reply("error");
     } finally {
       password?.fill(0);
-      inFlight = false;
+      inFlight = null;
       authorizing.delete(c.root);
     }
   }
@@ -547,6 +621,7 @@ export function createRemoteApprove(deps: RemoteDeps) {
       timers.clear();
       for (const c of cards.values()) finish(c, "closed");
       cards.clear();
+      openByRoot.clear();
     },
     /** Test and diagnostics view; never exposes keys. */
     get cards() {

@@ -76,9 +76,15 @@ export default async function island(bb: BbPluginApi) {
   bb.background.service("remote-approve", {
     async start(signal) {
       if (signal.aborted) return;
-      await remote.start();
-      await new Promise<void>((done) => signal.addEventListener("abort", () => done(), { once: true }));
-      remote.stop();
+      try {
+        await remote.start();
+        // The abort may land while start() awaits its first sync; a listener added after it never fires.
+        if (!signal.aborted) {
+          await new Promise<void>((done) => signal.addEventListener("abort", () => done(), { once: true }));
+        }
+      } finally {
+        remote.stop();
+      }
     },
   });
   bb.onDispose(() => {
