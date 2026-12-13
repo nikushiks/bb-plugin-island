@@ -5,7 +5,8 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { authorizing, REQUEST_TTL_MS } from "../lib/harness-lock.ts";
 import {
-  AWAY_GRACE_MS, BB_PUSH_COALESCE_MS, createRemoteApprove, FREEZE_MS, REMOTE_RENDERER_ID, ROOT_CARD_INTERVAL_MS,
+  AWAY_GRACE_MS, BB_PUSH_COALESCE_MS, createRemoteApprove, FREEZE_MS, REMOTE_RENDERER_ID,
+  remoteApproveContract, ROOT_CARD_INTERVAL_MS,
 } from "../lib/remote-approve.ts";
 import { encryptForCard, oaepLabel } from "../lib/remote-crypto.ts";
 
@@ -15,22 +16,50 @@ const tick = () => new Promise((done) => setImmediate(done));
 const PUSH_CHECK_MS = 7; // The test's stand-in for the 5 s wait before the fallback push check.
 
 // One Mac: a requests file, a clock, a screen, a fake BB (forms, pushes, kv) and a fake sudo.
-function world(t, { mode = "away", locked = true, helper = "/usr/local/libexec/zinit-harness-lock" } = {}) {
+function world(t, { mode = "away", locked = true, helper = "/usr/local/libexec/zinit-harness-lock", actionHelper = helper } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "island-remote-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const paths = { requestsPath: join(dir, "harness-lock-requests.json"), allowlistPath: join(dir, "allowlist.json") };
   const w = {
-    now: Date.now(), mode, locked, lockWorks: true, helper, pmset: 0,
+    now: Date.now(), mode, locked, lockWorks: true, helper, actionHelper, pmset: 0,
     forms: [], pushes: [], sudo: [], sudoOutcome: "approved", kv: new Map(), threads: new Map(), levels: new Map(),
   };
   w.save = (...rows) => {
     writeFileSync(paths.requestsPath + ".tmp", JSON.stringify({ schema_version: 1, requests: Object.fromEntries(rows.map((r) => [r.threadId, r])) }));
     renameSync(paths.requestsPath + ".tmp", paths.requestsPath);
   };
-  w.pending = () => JSON.parse(readFileSync(paths.requestsPath, "utf8")).requests;
+  w.saveDoc = (requestsRows, actionRows = []) => {
+    writeFileSync(paths.requestsPath + ".tmp", JSON.stringify({
+      schema_version: 1,
+      requests: Object.fromEntries(requestsRows.map((r) => [r.threadId, r])),
+      action_requests: Object.fromEntries(actionRows.map((r) => [r.id, r])),
+    }));
+    renameSync(paths.requestsPath + ".tmp", paths.requestsPath);
+  };
+  w.pendingDoc = () => JSON.parse(readFileSync(paths.requestsPath, "utf8"));
+  w.pending = () => w.pendingDoc().requests;
   w.request = (threadId, ageMs = 0, summary = "Edit: hooks/harness-lock.py", tool = "Edit") => {
     const createdAtMs = w.now - ageMs;
     return { id: `harness-lock:${threadId}:${createdAtMs}`, threadId, sourceThreadId: "thr_worker", tool, summary, createdAtMs };
+  };
+  w.actionRequest = (threadId, overrides = {}) => {
+    const createdAtMs = overrides.createdAtMs ?? w.now;
+    const base = {
+      id: `action-gate:${threadId}:${createdAtMs}`,
+      kind: "action_gate",
+      threadId,
+      sourceThreadId: "thr_worker",
+      actionClass: "db_write",
+      actionKey: "0123456789abcdef0123456789abcdef",
+      tool: "Bash",
+      summary: "psql mothership UPDATE gtm.people",
+      proofSummary: "dry-run 3 rows; copy rollback exit 0",
+      proofSha: "a".repeat(64),
+      createdAtMs,
+      ...overrides,
+    };
+    for (const [k, v] of Object.entries(base)) if (v === undefined) delete base[k];
+    return base;
   };
   w.bb = {
     ui: {
@@ -87,6 +116,7 @@ function world(t, { mode = "away", locked = true, helper = "/usr/local/libexec/z
         if (ms === PUSH_CHECK_MS) await w.pushGate; // Unset: the push check runs at once.
       },
       resolveHelper: () => w.helper,
+      resolveActionHelper: () => w.actionHelper,
       screen: {
         isLocked: async () => w.locked,
         lock: async () => {
@@ -390,4 +420,86 @@ test("a stop while a card's counters save shows no form, and the reload still ca
   await m.sync();
   assert.equal(w.forms.length, 1);
   assert.equal(w.forms[0].signal.aborted, false);
+});
+
+test("action_gate remote cards coexist with harness-lock on the same root, stay dormant on v1 helper, and use server-side grant fields only", async (t) => {
+  // Dormant when actionHelper is null (v1 helper installed): harness-lock still opens, action_gate does not.
+  const v1 = world(t, { actionHelper: null });
+  const vm = v1.manager();
+  const h1 = v1.request("thr_granite"), a1 = v1.actionRequest("thr_granite");
+  v1.saveDoc([h1], [a1]);
+  await vm.sync();
+  assert.deepEqual(v1.forms.map((f) => f.req.payload.requestId), [h1.id]);
+
+  // Active when v2 helper is installed: both harness-lock and action_gate open on the same root.
+  const w = world(t);
+  const m = w.manager();
+  const hReq = w.request("thr_granite");
+  const dbReq = w.actionRequest("thr_granite");
+  const chatReq = w.actionRequest("thr_granite", {
+    createdAtMs: w.now - 1000,
+    actionClass: "chat_send",
+    tool: "sdr_send_new_mail",
+    summary: "Send email to Granite Ridge buyer",
+    proofSummary: undefined,
+    proofSha: undefined,
+  });
+  w.saveDoc([hReq], [dbReq, chatReq]);
+  await m.sync();
+  assert.equal(w.forms.length, 3);
+
+  const dbForm = w.forms.find((f) => f.req.payload.requestId === dbReq.id);
+  const chatForm = w.forms.find((f) => f.req.payload.requestId === chatReq.id);
+  assert.ok(dbForm && chatForm);
+  assert.equal(dbForm.req.title, "[DB WRITE] Bash · psql mothership UPDATE gtm.people");
+
+  const view = await m.rpc["harnessLock.card"]({ cardId: cardOf(dbForm) }, client);
+  assert.equal(view.kind, "action_gate");
+  assert.equal(view.actionClass, "db_write");
+  assert.equal(view.display.proofSummary, "dry-run 3 rows; copy rollback exit 0");
+  assert.ok(view.key);
+
+  // Client cannot inject sourceThreadId/actionClass/actionKey/proofSha/ttlMin through the RPC schema.
+  const ct = await encryptForCard(
+    view.key.spki,
+    oaepLabel(cardOf(dbForm), view.requestId, view.key.nonce),
+    new TextEncoder().encode(PASSWORD),
+  );
+  assert.equal(
+    remoteApproveContract["harnessLock.attempt"].input.safeParse({
+      cardId: cardOf(dbForm), requestId: view.requestId, nonce: view.key.nonce, ct,
+      actionClass: "paid_run", sourceThreadId: "thr_attacker",
+    }).success,
+    false,
+  );
+
+  // Approve 1-time action grant without hours: sudo gets strict server-side grant-action parameters.
+  const res = await m.rpc["harnessLock.attempt"]({
+    cardId: cardOf(dbForm), requestId: view.requestId, nonce: view.key.nonce, ct,
+  }, client);
+  assert.equal(res.outcome, "approved");
+  assert.deepEqual(w.sudo, [{
+    kind: "action_gate",
+    helper: "/usr/local/libexec/zinit-harness-lock",
+    root: "thr_granite",
+    sourceThreadId: "thr_worker",
+    requestId: dbReq.id,
+    actionClass: "db_write",
+    actionKey: dbReq.actionKey,
+    ttlMin: 15,
+    proofSha: dbReq.proofSha,
+    password: PASSWORD,
+  }]);
+  await dbForm.submit({ cardId: cardOf(dbForm), done: true });
+  assert.deepEqual(dbForm.description, { title: "Одобрено на 1 раз (15 мин)" });
+
+  // Harness-lock request and second action request remain intact on disk.
+  assert.deepEqual(w.pendingDoc().requests[hReq.threadId], hReq);
+  assert.equal(w.pendingDoc().action_requests[dbReq.id], undefined);
+  assert.deepEqual(w.pendingDoc().action_requests[chatReq.id], chatReq);
+
+  // Deny second action request: removes only chatReq, leaves hReq intact.
+  await m.rpc["harnessLock.deny"]({ cardId: cardOf(chatForm), requestId: chatReq.id }, client);
+  assert.deepEqual(w.pendingDoc().requests[hReq.threadId], hReq);
+  assert.deepEqual(w.pendingDoc().action_requests, {});
 });
