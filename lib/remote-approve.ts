@@ -10,16 +10,23 @@ import {
 } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
+  ACTION_CLASS_BADGE,
+  ACTION_CLASSES,
+  ACTION_GRANT_TTL_MIN,
+  type ActionGateRequest,
   authorizing,
   DEFAULT_REQUESTS_PATH,
+  dismissActionRequestWithRetry,
   dismissHarnessRequestWithRetry,
   type HarnessLockRequest,
-  isRequestOf,
   type HarnessPaths,
+  isActionRequestOf,
+  isRequestOf,
+  readPendingActionRequests,
   readPendingHarnessRequests,
   REQUEST_TTL_MS,
 } from "./harness-lock.ts";
-import { resolveUnlockHelper } from "./helper.ts";
+import { resolveActionGrantHelper, resolveUnlockHelper } from "./helper.ts";
 import {
   CT_MAX_CHARS,
   decryptFromCard,
@@ -53,8 +60,16 @@ export type AttemptOutcome =
   | "timeout" | "not_locked" | "helper_missing" | "error";
 
 const token = z.string().regex(/^[A-Za-z0-9_-]{22}$/);
-const display = z.strictObject({ threadTitle: z.string(), tool: z.string(), summary: z.string() });
+const actionClassSchema = z.enum(ACTION_CLASSES);
+const display = z.strictObject({
+  threadTitle: z.string(),
+  tool: z.string(),
+  summary: z.string(),
+  proofSummary: z.string().optional(),
+});
 const cardView = z.strictObject({
+  kind: z.enum(["harness_lock", "action_gate"]),
+  actionClass: actionClassSchema.nullable(),
   status: z.enum(["open", "approved", "denied", "expired", "stale", "closed"]),
   requestId: z.string(),
   display,
@@ -64,6 +79,7 @@ const cardView = z.strictObject({
   pausedUntilMs: z.number().nullable(),
   expiresAtMs: z.number(),
   approvedHours: z.number().nullable(),
+  approvedTtlMin: z.number().nullable(),
 });
 const attemptView = z.strictObject({
   outcome: z.enum([
@@ -84,7 +100,7 @@ export const remoteApproveContract = defineRpcContract({
       cardId: token,
       requestId: z.string().max(256),
       nonce: token,
-      hours: z.union([z.literal(2), z.literal(12)]),
+      hours: z.union([z.literal(2), z.literal(12)]).optional(),
       ct: z.string().min(1).max(CT_MAX_CHARS),
     }),
     output: attemptView,
@@ -187,17 +203,25 @@ export function sanitize(text: string, max: number) {
   return clean.length > max ? clean.slice(0, max - 1).trimEnd() + "…" : clean;
 }
 const HOME = homedir();
+function shortenHome(text: string) {
+  return HOME.length > 1 ? text.split(HOME + "/").join("~/") : text;
+}
 /** What the request touches: the hook writes `<tool>: <target>`, and the card already names the tool. */
 export function targetText(req: Pick<HarnessLockRequest, "tool" | "summary">) {
   const prefix = `${req.tool}: `;
   const text = req.summary.startsWith(prefix) ? req.summary.slice(prefix.length) : req.summary;
-  return HOME.length > 1 ? text.split(HOME + "/").join("~/") : text;
+  return shortenHome(text);
 }
 export function formTitle(req: Pick<HarnessLockRequest, "tool" | "summary">) {
   return sanitize(`Замок: ${req.tool} · ${targetText(req)}`, 80);
 }
+export function actionFormTitle(req: Pick<ActionGateRequest, "actionClass" | "tool" | "summary">) {
+  return sanitize(`[${ACTION_CLASS_BADGE[req.actionClass]}] ${req.tool} · ${targetText(req)}`, 80);
+}
 
 interface Card {
+  kind: "harness_lock" | "action_gate";
+  action: ActionGateRequest | null;
   cardId: string;
   root: string;
   requestId: string;
@@ -211,6 +235,7 @@ interface Card {
   keying: Promise<void> | null;
   status: CardStatus;
   approvedHours: number | null;
+  approvedTtlMin: number | null;
 }
 
 type Bb = Pick<BbPluginApi, "ui" | "log" | "storage"> & {
@@ -223,6 +248,7 @@ export interface RemoteDeps {
   now?: () => number;
   screen?: Screen;
   resolveHelper?: () => string | null;
+  resolveActionHelper?: () => string | null;
   runSudo?: (request: SudoRequest) => Promise<{ outcome: SudoOutcome }>;
   keyBits?: number;
   sleep?: (ms: number) => Promise<void>;
@@ -249,10 +275,11 @@ export function createRemoteApprove(deps: RemoteDeps) {
   const now = deps.now ?? Date.now;
   const screen = deps.screen ?? macScreen;
   const resolveHelper = deps.resolveHelper ?? (() => resolveUnlockHelper());
+  const resolveActionHelper = deps.resolveActionHelper ?? (() => resolveActionGrantHelper());
   const runSudo = deps.runSudo ?? ((request: SudoRequest) => runSudoUnlock(request));
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
   const requestsPath = deps.paths?.requestsPath ?? DEFAULT_REQUESTS_PATH;
-  const cards = new Map<string, Card>(), openByRoot = new Map<string, Card>();
+  const cards = new Map<string, Card>(), openByRoot = new Map<string, Card>(), openActions = new Map<string, Card>();
   const limits = emptyLimits();
   const timers = new Set<NodeJS.Timeout>();
   let inFlight: Card | null = null, lastScreenLockAt = -Infinity, syncing: Promise<void> | null = null, again = false;
@@ -299,12 +326,20 @@ export function createRemoteApprove(deps: RemoteDeps) {
   function finish(card: Card, status: CardStatus) {
     if (card.status === "open") card.status = status;
     retire(card);
-    if (openByRoot.get(card.root) === card) openByRoot.delete(card.root);
+    if (card.kind === "action_gate") {
+      if (openActions.get(card.requestId) === card) openActions.delete(card.requestId);
+    } else if (openByRoot.get(card.root) === card) {
+      openByRoot.delete(card.root);
+    }
     if (status === "approved" || status === "denied") later(() => card.abort.abort(), CLOSE_AFTER_FINAL_MS);
     else card.abort.abort();
   }
   function describe(card: Card) {
-    if (card.status === "approved") return { title: `Разблокировано на ${card.approvedHours} ч` };
+    if (card.status === "approved") {
+      return card.kind === "action_gate"
+        ? { title: `Одобрено на 1 раз (${card.approvedTtlMin ?? ACTION_GRANT_TTL_MIN} мин)` }
+        : { title: `Разблокировано на ${card.approvedHours} ч` };
+    }
     if (card.status === "denied") return { title: "Отклонено" };
     if (card.status === "expired") return { title: "Истекло" };
     return { title: "Закрыто" };
@@ -378,6 +413,8 @@ export function createRemoteApprove(deps: RemoteDeps) {
     const threadName = (await threadTitle(req.threadId)).title;
     if (stopped || openByRoot.has(req.threadId)) return;
     const at = now(), card: Card = {
+      kind: "harness_lock",
+      action: null,
       cardId: randomToken(16),
       root: req.threadId,
       requestId: req.id,
@@ -390,6 +427,7 @@ export function createRemoteApprove(deps: RemoteDeps) {
       keying: null,
       status: "open",
       approvedHours: null,
+      approvedTtlMin: null,
     };
     limits.carded[req.id] = at;
     limits.lastCardAt[req.threadId] = at;
@@ -420,36 +458,134 @@ export function createRemoteApprove(deps: RemoteDeps) {
       .finally(() => finish(card, "closed"));
     void fallbackPush(card, title).catch(() => {});
   }
-  function reconcileCard(card: Card, pending: Map<string, HarnessLockRequest>) {
+  async function openAction(req: ActionGateRequest) {
+    const threadName = (await threadTitle(req.threadId)).title;
+    if (stopped || openActions.has(req.id)) return;
+    const at = now();
+    const cardDisplay: z.infer<typeof display> = {
+      threadTitle: threadName,
+      tool: sanitize(req.tool, 60),
+      summary: sanitize(targetText(req), 200),
+      ...(req.proofSummary ? { proofSummary: sanitize(shortenHome(req.proofSummary), 240) } : {}),
+    };
+    const card: Card = {
+      kind: "action_gate",
+      action: req,
+      cardId: randomToken(16),
+      root: req.threadId,
+      requestId: req.id,
+      display: cardDisplay,
+      openedAtMs: at,
+      viewedAtMs: null,
+      expiresAtMs: req.createdAtMs + REQUEST_TTL_MS,
+      abort: new AbortController(),
+      key: null,
+      keying: null,
+      status: "open",
+      approvedHours: null,
+      approvedTtlMin: null,
+    };
+    limits.carded[req.id] = at;
+    cards.set(card.cardId, card);
+    openActions.set(card.requestId, card);
+    await saveLimits();
+    if (stopped || card.status !== "open") {
+      cards.delete(card.cardId);
+      if (openActions.get(card.requestId) === card) openActions.delete(card.requestId);
+      delete limits.carded[req.id];
+      await saveLimits();
+      return;
+    }
+    const title = actionFormTitle(req);
+    bb.log.info(`remote_action_card opened ${card.cardId}`);
+    void bb.ui.requestInput({
+      threadId: card.root,
+      rendererId: REMOTE_RENDERER_ID,
+      title,
+      payload: {
+        v: 1, kind: "action_gate", actionClass: req.actionClass,
+        cardId: card.cardId, requestId: card.requestId, ...card.display,
+      },
+      timeoutMs: Math.max(1_000, card.expiresAtMs - now()),
+      presentation: { label: { pending: "Разовое действие ждёт одобрения", completed: "Разовое действие" } },
+      describeSubmission: () => describe(card),
+    }, { signal: card.abort.signal })
+      .catch(() => undefined)
+      .finally(() => finish(card, "closed"));
+    void fallbackPush(card, title).catch(() => {});
+  }
+  function sameActionTarget(a: ActionGateRequest, b: ActionGateRequest) {
+    return a.id === b.id && a.threadId === b.threadId && a.sourceThreadId === b.sourceThreadId &&
+      a.actionClass === b.actionClass && a.actionKey === b.actionKey && (a.proofSha ?? null) === (b.proofSha ?? null);
+  }
+  function reconcileCard(
+    card: Card,
+    pending: Map<string, HarnessLockRequest>,
+    pendingActions?: Map<string, ActionGateRequest>,
+  ) {
     if (card.status !== "open") return;
     if (now() >= card.expiresAtMs) finish(card, "expired");
-    else if (pending.get(card.root)?.id !== card.requestId) finish(card, "stale");
+    else if (card.kind === "action_gate") {
+      const current = pendingActions?.get(card.requestId);
+      if (!current || !card.action || !sameActionTarget(current, card.action)) finish(card, "stale");
+    } else if (pending.get(card.root)?.id !== card.requestId) {
+      finish(card, "stale");
+    }
   }
   async function syncOnce() {
-    const mode = deps.mode(), pending = readPendingHarnessRequests({ ...deps.paths, nowMs: now() });
+    const mode = deps.mode(), atNow = now();
+    const pending = readPendingHarnessRequests({ ...deps.paths, nowMs: atNow });
+    const actionHelper = resolveActionHelper();
+    const pendingActions = actionHelper
+      ? readPendingActionRequests({ ...deps.paths, nowMs: atNow })
+      : new Map<string, ActionGateRequest>();
     for (const [id, c] of cards) if (c.status !== "open" && now() > c.expiresAtMs + GLOBAL_WINDOW_MS) cards.delete(id);
     for (const card of [...openByRoot.values()]) {
       if (mode === "off") finish(card, "stale");
-      else reconcileCard(card, pending);
+      else reconcileCard(card, pending, pendingActions);
     }
-    if (mode === "off" || !pending.size || !resolveHelper()) return;
+    for (const card of [...openActions.values()]) {
+      if (mode === "off" || !actionHelper) finish(card, "stale");
+      else reconcileCard(card, pending, pendingActions);
+    }
+    if (mode === "off") return;
+    const canUnlock = pending.size > 0 && Boolean(resolveHelper());
+    const canAction = pendingActions.size > 0 && Boolean(actionHelper);
+    if (!canUnlock && !canAction) return;
     await loadLimits();
     if (stopped) return;
     let locked: boolean | null | undefined;
-    for (const req of pending.values()) {
-      if (stopped) return;
-      const at = now();
-      // The helper refuses any other id shape, so a card for it could never approve.
-      if (!isRequestOf(req.threadId, req.id)) continue;
-      if (limits.carded[req.id] || openByRoot.has(req.threadId)) continue;
-      if (req.createdAtMs + REQUEST_TTL_MS - at < MIN_CARD_LIFE_MS) continue;
-      if (at - (limits.lastCardAt[req.threadId] ?? -Infinity) < ROOT_CARD_INTERVAL_MS) continue;
-      if (mode === "away" && at - req.createdAtMs < AWAY_GRACE_MS) {
-        locked ??= await screen.isLocked();
+    if (canUnlock) {
+      for (const req of pending.values()) {
         if (stopped) return;
-        if (locked !== true) continue;
+        const at = now();
+        // The helper refuses any other id shape, so a card for it could never approve.
+        if (!isRequestOf(req.threadId, req.id)) continue;
+        if (limits.carded[req.id] || openByRoot.has(req.threadId)) continue;
+        if (req.createdAtMs + REQUEST_TTL_MS - at < MIN_CARD_LIFE_MS) continue;
+        if (at - (limits.lastCardAt[req.threadId] ?? -Infinity) < ROOT_CARD_INTERVAL_MS) continue;
+        if (mode === "away" && at - req.createdAtMs < AWAY_GRACE_MS) {
+          locked ??= await screen.isLocked();
+          if (stopped) return;
+          if (locked !== true) continue;
+        }
+        await open(req);
       }
-      await open(req);
+    }
+    if (canAction) {
+      for (const req of pendingActions.values()) {
+        if (stopped) return;
+        const at = now();
+        if (!isActionRequestOf(req.threadId, req.id)) continue;
+        if (limits.carded[req.id] || openActions.has(req.id)) continue;
+        if (req.createdAtMs + REQUEST_TTL_MS - at < MIN_CARD_LIFE_MS) continue;
+        if (mode === "away" && at - req.createdAtMs < AWAY_GRACE_MS) {
+          locked ??= await screen.isLocked();
+          if (stopped) return;
+          if (locked !== true) continue;
+        }
+        await openAction(req);
+      }
     }
   }
   function sync(): Promise<void> {
@@ -475,7 +611,12 @@ export function createRemoteApprove(deps: RemoteDeps) {
   function find(cardId: string) {
     const card = cards.get(cardId);
     if (!card) throw new Refusal({ code: "not_found", message: "Card not found." });
-    reconcileCard(card, readPendingHarnessRequests({ ...deps.paths, nowMs: now() }));
+    const atNow = now();
+    reconcileCard(
+      card,
+      readPendingHarnessRequests({ ...deps.paths, nowMs: atNow }),
+      card.kind === "action_gate" ? readPendingActionRequests({ ...deps.paths, nowMs: atNow }) : undefined,
+    );
     return card;
   }
   async function ensureKey(card: Card) {
@@ -520,13 +661,15 @@ export function createRemoteApprove(deps: RemoteDeps) {
       ? { spki: c.key.spki, nonce: c.key.nonce }
       : null;
     return {
+      kind: c.kind,
+      actionClass: c.action?.actionClass ?? null,
       status: c.status, requestId: c.requestId, display: c.display, key, ...limit,
-      expiresAtMs: c.expiresAtMs, approvedHours: c.approvedHours,
+      expiresAtMs: c.expiresAtMs, approvedHours: c.approvedHours, approvedTtlMin: c.approvedTtlMin,
     };
   }
 
   async function attempt(
-    input: { cardId: string; requestId: string; nonce: string; hours: 2 | 12; ct: string },
+    input: { cardId: string; requestId: string; nonce: string; hours?: 2 | 12; ct: string },
     ctx: { experimental_caller: ExperimentalPluginRpcCaller },
   ): Promise<AttemptView> {
     rejectPlugins(ctx.experimental_caller);
@@ -537,11 +680,12 @@ export function createRemoteApprove(deps: RemoteDeps) {
     };
     if (c.status === "expired") return reply("expired");
     if (c.status !== "open" || !sameText(c.requestId, input.requestId)) return reply("stale");
+    if (c.kind === "harness_lock" && input.hours !== 2 && input.hours !== 12) return reply("error");
     await loadLimits();
     if (frozenUntil(c.requestId)) return reply("frozen");
     if (pausedUntil()) return reply("paused");
     if (inFlight || authorizing.has(c.root)) return reply("busy");
-    const helper = resolveHelper();
+    const helper = c.kind === "action_gate" ? resolveActionHelper() : resolveHelper();
     if (!helper) return reply("helper_missing");
     const key = c.key;
     if (!key || !sameText(key.nonce, input.nonce)) return reply("stale");
@@ -556,16 +700,49 @@ export function createRemoteApprove(deps: RemoteDeps) {
         return reply("wrong_password");
       }
       if (!(await lockScreen())) return reply("not_locked");
-      reconcileCard(c, readPendingHarnessRequests({ ...deps.paths, nowMs: now() }));
+      const atNow = now();
+      reconcileCard(
+        c,
+        readPendingHarnessRequests({ ...deps.paths, nowMs: atNow }),
+        c.kind === "action_gate" ? readPendingActionRequests({ ...deps.paths, nowMs: atNow }) : undefined,
+      );
       if (c.status !== "open") return reply(c.status === "expired" ? "expired" : "stale");
-      const { outcome } = await runSudo({ helper, root: c.root, requestId: c.requestId, hours: input.hours, password });
+      let sudoReq: SudoRequest;
+      if (c.kind === "action_gate") {
+        const act = c.action;
+        if (!act) return reply("stale");
+        sudoReq = {
+          kind: "action_gate",
+          helper,
+          root: act.threadId,
+          sourceThreadId: act.sourceThreadId,
+          requestId: act.id,
+          actionClass: act.actionClass,
+          actionKey: act.actionKey,
+          ttlMin: ACTION_GRANT_TTL_MIN,
+          ...(act.proofSha ? { proofSha: act.proofSha } : {}),
+          password,
+        };
+      } else {
+        sudoReq = { helper, root: c.root, requestId: c.requestId, hours: input.hours!, password };
+      }
+      const { outcome } = await runSudo(sudoReq);
       password = null; // The runner zeroed it.
       if (outcome === "approved") {
-        c.approvedHours = input.hours;
-        try {
-          await dismissHarnessRequestWithRetry(c.root, requestsPath, c.requestId);
-        } catch {
-          // The grant is live; the hook and the tracker drop the request on their next read.
+        if (c.kind === "action_gate") {
+          c.approvedTtlMin = ACTION_GRANT_TTL_MIN;
+          try {
+            await dismissActionRequestWithRetry(c.requestId, requestsPath);
+          } catch {
+            // The grant is live; the hook and the tracker drop the request on their next read.
+          }
+        } else {
+          c.approvedHours = input.hours!;
+          try {
+            await dismissHarnessRequestWithRetry(c.root, requestsPath, c.requestId);
+          } catch {
+            // The grant is live; the hook and the tracker drop the request on their next read.
+          }
         }
         finish(c, "approved");
         return reply("approved");
@@ -588,7 +765,11 @@ export function createRemoteApprove(deps: RemoteDeps) {
       throw new Refusal({ code: "conflict", message: "This card is closed." });
     }
     if (authorizing.has(c.root)) throw new Refusal({ code: "conflict", message: "An unlock is in progress." });
-    await dismissHarnessRequestWithRetry(c.root, requestsPath, c.requestId);
+    if (c.kind === "action_gate") {
+      await dismissActionRequestWithRetry(c.requestId, requestsPath);
+    } else {
+      await dismissHarnessRequestWithRetry(c.root, requestsPath, c.requestId);
+    }
     finish(c, "denied");
     bb.log.info(`remote_deny ${c.cardId}`);
     return { ok: true as const };
@@ -624,6 +805,7 @@ export function createRemoteApprove(deps: RemoteDeps) {
       for (const c of cards.values()) finish(c, "closed");
       cards.clear();
       openByRoot.clear();
+      openActions.clear();
     },
     /** Test and diagnostics view; never exposes keys. */
     get cards() {

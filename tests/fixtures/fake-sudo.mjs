@@ -16,8 +16,13 @@ const lines = stdin.filter((b) => b === 0x0a).length;
 const endsWithNewline = stdin.at(-1) === 0x0a;
 for (const c of chunks) c.fill(0);
 stdin.fill(0);
-const root = args[7];
-const out = mode === "ok" && match ? `zinit-harness-lock: unlocked ${root} until 2026-12-14T00:00:00+00:00\n` : "";
+const action = args[6];
+const target = args[7];
+const out = mode === "ok" && match
+  ? action === "grant-action"
+    ? `zinit-harness-lock: granted ag_0123456789abcdef01234567 for ${target} until 2026-12-13T12:15:00+00:00\n`
+    : `zinit-harness-lock: unlocked ${target} until 2026-12-14T00:00:00+00:00\n`
+  : "";
 const err = out ? "" : "Sorry, try again.\nsudo: no password was provided\nsudo: 1 incorrect password attempt\n";
 writeFileSync(report, JSON.stringify({ args, env: process.env, ps, match, lines, endsWithNewline, out, err }));
 if (mode === "hang") setInterval(() => {}, 1000);
