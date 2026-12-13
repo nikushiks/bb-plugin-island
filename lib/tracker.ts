@@ -3,11 +3,16 @@ import { type FSWatcher, watch } from "node:fs";
 import { basename, dirname } from "node:path";
 import { z } from "zod";
 import {
+  ACTION_CLASS_BADGE,
+  type ActionGateRequest,
   DEFAULT_REQUESTS_PATH,
   type HarnessPaths,
+  readPendingActionRequests,
   readPendingHarnessRequests,
+  toActionGateInteraction,
   toHarnessLockInteraction,
 } from "./harness-lock.ts";
+import { resolveActionGrantHelper } from "./helper.ts";
 import { type IslandInteraction, normalizeInteraction, type Pending } from "./interactions.ts";
 import { REMOTE_RENDERER_ID } from "./remote-approve.ts";
 
@@ -95,7 +100,7 @@ export function classify(
   now = Date.now(),
   waiting = false,
 ): IslandStatus {
-  if (pending[0]?.rawKind === "harness_lock") return "needs_approval";
+  if (pending[0]?.rawKind === "harness_lock" || pending[0]?.rawKind === "action_gate") return "needs_approval";
   if (pending.some((i) => i.kind === "plan")) return "needs_plan";
   if (pending.some((i) => i.kind === "approval")) return "needs_approval";
   if (pending.length || row.hasPendingInteraction) return "needs_answer";
@@ -236,7 +241,13 @@ const withTimeout = <T>(work: () => Promise<T>, fallback: T): Promise<T> =>
     new Promise<T>((done) => setTimeout(() => done(fallback), rpcTimeoutMs).unref?.()),
   ]);
 
-export function createTracker(bb: BbPluginApi, settings: () => Settings, changed: () => void, harness: HarnessPaths = {}) {
+export function createTracker(
+  bb: BbPluginApi,
+  settings: () => Settings,
+  changed: () => void,
+  harness: HarnessPaths & { resolveActionHelper?: () => string | null } = {},
+) {
+  const resolveActionHelper = harness.resolveActionHelper ?? (() => resolveActionGrantHelper());
   const api = bb.sdk.threads,
     entries = new Map<string, Entry>(),
     projects = new Map<string, string>();
@@ -304,6 +315,14 @@ export function createTracker(bb: BbPluginApi, settings: () => Settings, changed
   function publish() {
     if (!enabled) return;
     const now = Date.now(), requests = readPendingHarnessRequests({ ...harness, nowMs: now });
+    const actionsByThread = new Map<string, ActionGateRequest[]>();
+    if (resolveActionHelper()) {
+      for (const act of readPendingActionRequests({ ...harness, nowMs: now }).values()) {
+        const list = actionsByThread.get(act.threadId) ?? [];
+        list.push(act);
+        actionsByThread.set(act.threadId, list);
+      }
+    }
     const build = (e: Entry, interactions: IslandInteraction[], status: IslandStatus): IslandThread => {
       const r = e.row, { requestId, ...detail } = e.detail;
       const subs = settings().showSubtasks
@@ -362,11 +381,17 @@ export function createTracker(bb: BbPluginApi, settings: () => Settings, changed
       shown.map((e) => {
         // Keep SDK cards intact so a dismissal or expiry takes effect on the next publish.
         const req = requests.get(e.row.id);
-        let interactions = e.cards;
+        const actions = actionsByThread.get(e.row.id) ?? [];
+        const local: IslandInteraction[] = [];
         if (req) {
-          if (!e.cards.some((card) => card.id === req.id)) interactions = [toHarnessLockInteraction(req), ...e.cards];
+          if (!e.cards.some((card) => card.id === req.id)) local.push(toHarnessLockInteraction(req));
           alert(e, "approval", req.id, `Замок харнесса: ${req.summary}`);
         }
+        for (const act of actions) {
+          if (!e.cards.some((card) => card.id === act.id)) local.push(toActionGateInteraction(act));
+          alert(e, "approval", act.id, `[${ACTION_CLASS_BADGE[act.actionClass]}] ${act.summary}`);
+        }
+        const interactions = local.length ? [...local, ...e.cards] : e.cards;
         return {
           id: e.row.id,
           entry: e,
@@ -444,6 +469,11 @@ export function createTracker(bb: BbPluginApi, settings: () => Settings, changed
     if (signal.aborted || entries.get(id) !== e || e.turn !== turn) return;
     e.wait = waitOf(e);
     if (readPendingHarnessRequests(harness).has(id)) pending++;
+    if (resolveActionHelper()) {
+      for (const act of readPendingActionRequests(harness).values()) {
+        if (act.threadId === id) pending++;
+      }
+    }
     const reply = e.reply ?? e.detail.lastAssistantPreview;
     if (shouldChime({ row: e.row, pending, wait: e.wait, reply })) alert(e, "completed", key, reply || "Turn completed");
     publish();

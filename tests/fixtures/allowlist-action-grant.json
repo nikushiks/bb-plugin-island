@@ -1,0 +1,33 @@
+{
+  "action_grants": {
+    "ag_ba585d2572a195b55012bc07": {
+      "action_class": "db_write",
+      "action_key": "0123456789abcdef0123456789abcdef",
+      "expires_at": "2026-12-13T12:15:00+00:00",
+      "granted_at": "2026-12-13T12:00:00+00:00",
+      "proof_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "request_id": "action-gate:thr_granite:1797163140000",
+      "root": "thr_granite",
+      "thread": "thr_worker",
+      "uses_max": 1,
+      "via": "touch-id"
+    }
+  },
+  "allowed_threads": {
+    "thr_29ezy5d5ah": {
+      "expires_at": "2026-12-13T21:43:36.626358+00:00",
+      "granted_at": "2026-12-13T09:43:36.626358+00:00",
+      "reason": "BB Island"
+    },
+    "thr_futurekeys": {
+      "expires_at": "2026-12-13T14:00:00+00:00",
+      "granted_at": "2026-12-13T10:00:00+00:00",
+      "reason": "BB remote \u00b7 password",
+      "request_id": "harness-lock:thr_futurekeys:1797163200000",
+      "scope": "kept as is",
+      "via": "password"
+    }
+  },
+  "manual_terminal_until": "2026-12-13T13:00:00+00:00",
+  "schema_version": 1
+}

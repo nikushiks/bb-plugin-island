@@ -9,6 +9,12 @@ import { type PluginPendingInteractionProps, useRpc } from "@get-bb/plugin-sdk/a
 import type { AttemptView, CardView, remoteApproveContract } from "../lib/remote-approve.ts";
 import { encryptForCard, oaepLabel, passwordBytesValid, randomToken } from "../lib/remote-crypto.ts";
 
+const CLASS_BADGE: Record<NonNullable<CardView["actionClass"]>, string> = {
+  db_write: "DB WRITE",
+  chat_send: "CHAT SEND",
+  paid_run: "PAID RUN",
+};
+
 const OUTCOME_TEXT: Record<AttemptView["outcome"], string> = {
   approved: "Разблокировано",
   wrong_password: "Неверный пароль",
@@ -26,7 +32,7 @@ const OUTCOME_TEXT: Record<AttemptView["outcome"], string> = {
 function readPayload(value: unknown) {
   const v = typeof value === "object" && value !== null ? value as Record<string, unknown> : {};
   const text = (key: string) => (typeof v[key] === "string" ? v[key] as string : "");
-  return { cardId: text("cardId") };
+  return { cardId: text("cardId"), kind: text("kind") };
 }
 
 function clock(ms: number | null) {
@@ -35,7 +41,7 @@ function clock(ms: number | null) {
 
 export function RemoteApproveCard({ interaction, submit, cancel }: PluginPendingInteractionProps) {
   const rpc = useRpc<typeof remoteApproveContract>();
-  const { cardId } = readPayload(interaction.payload);
+  const { cardId, kind: payloadKind } = readPayload(interaction.payload);
   const field = useRef<HTMLInputElement>(null);
   const fieldName = useRef("f" + randomToken(8)).current;
   const [card, setCard] = useState<CardView | null>(null);
@@ -96,11 +102,16 @@ export function RemoteApproveCard({ interaction, submit, cancel }: PluginPending
     setWorking(true);
     setMessage("Проверяю на Mac…");
     try {
-      const result = await rpc.call("harnessLock.attempt", {
-        cardId, requestId: view.requestId, nonce: view.key.nonce, hours, ct,
-      });
+      const isAction = view.kind === "action_gate";
+      const result = await rpc.call(
+        "harnessLock.attempt",
+        isAction
+          ? { cardId, requestId: view.requestId, nonce: view.key.nonce, ct }
+          : { cardId, requestId: view.requestId, nonce: view.key.nonce, hours, ct },
+      );
       const left = result.outcome === "wrong_password" && result.attemptsLeft > 0 ? `, осталось ${result.attemptsLeft}` : "";
-      setMessage(OUTCOME_TEXT[result.outcome] + left);
+      const text = result.outcome === "approved" && isAction ? "Одобрено на 1 раз (15 мин)" : OUTCOME_TEXT[result.outcome];
+      setMessage(text + left);
       if (result.outcome === "approved") {
         await done();
         return;
@@ -131,6 +142,8 @@ export function RemoteApproveCard({ interaction, submit, cancel }: PluginPending
   }
 
   const open = card?.status === "open";
+  const isAction = card ? card.kind === "action_gate" : payloadKind === "action_gate";
+  const badge = isAction && card?.actionClass ? CLASS_BADGE[card.actionClass] : null;
   const blocked = card?.frozenUntilMs
     ? `Заморожено до ${clock(card.frozenUntilMs)}`
     : card?.pausedUntilMs
@@ -143,11 +156,23 @@ export function RemoteApproveCard({ interaction, submit, cancel }: PluginPending
   return (
     <div className="flex flex-col gap-3 rounded-lg border border-border bg-card p-4 text-foreground">
       <div className="flex flex-col gap-1">
-        <div className="text-sm font-semibold">Замок харнесса: открыть этот тред?</div>
+        <div className="flex flex-wrap items-center gap-2 text-sm font-semibold">
+          {badge && (
+            <span className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-xs font-semibold">
+              {badge}
+            </span>
+          )}
+          <span>{isAction ? "Разовое действие (15 мин): одобрить?" : "Замок харнесса: открыть этот тред?"}</span>
+        </div>
         {card && (
           <div className="text-sm text-muted-foreground break-words">
             {card.display.threadTitle && <div>{card.display.threadTitle}</div>}
             <div>{card.display.tool} · {card.display.summary}</div>
+            {isAction && card.display.proofSummary && (
+              <div className="mt-1 rounded border border-border/60 bg-muted/40 px-2.5 py-1.5 font-mono text-xs text-foreground">
+                Proof: {card.display.proofSummary}
+              </div>
+            )}
             <div>До {clock(card.expiresAtMs)}{open && !blocked ? ` · попыток: ${card.attemptsLeft}` : ""}</div>
           </div>
         )}
@@ -179,21 +204,23 @@ export function RemoteApproveCard({ interaction, submit, cancel }: PluginPending
             }}
             className="h-10 rounded-md border border-border bg-background px-3 text-base text-foreground"
           />
-          <div className="flex gap-2" role="radiogroup" aria-label="Срок">
-            {([2, 12] as const).map((h) => (
-              <button
-                key={h}
-                type="button"
-                role="radio"
-                aria-checked={hours === h}
-                onClick={() => setHours(h)}
-                className={"h-9 flex-1 rounded-md border border-border text-sm " +
-                  (hours === h ? "bg-primary text-primary-foreground" : "bg-background text-foreground")}
-              >
-                {h} ч
-              </button>
-            ))}
-          </div>
+          {!isAction && (
+            <div className="flex gap-2" role="radiogroup" aria-label="Срок">
+              {([2, 12] as const).map((h) => (
+                <button
+                  key={h}
+                  type="button"
+                  role="radio"
+                  aria-checked={hours === h}
+                  onClick={() => setHours(h)}
+                  className={"h-9 flex-1 rounded-md border border-border text-sm " +
+                    (hours === h ? "bg-primary text-primary-foreground" : "bg-background text-foreground")}
+                >
+                  {h} ч
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       )}
       {note && <div className="text-sm text-muted-foreground">{note}</div>}
@@ -205,7 +232,7 @@ export function RemoteApproveCard({ interaction, submit, cancel }: PluginPending
             onClick={() => void approve()}
             className="h-9 rounded-md bg-primary px-4 text-sm text-primary-foreground disabled:opacity-50"
           >
-            Одобрить
+            {isAction ? "Approve once (15 min)" : "Одобрить"}
           </button>
         )}
         {open && (
@@ -215,7 +242,7 @@ export function RemoteApproveCard({ interaction, submit, cancel }: PluginPending
             onClick={() => void deny()}
             className="h-9 rounded-md border border-border px-4 text-sm text-destructive disabled:opacity-50"
           >
-            Отклонить
+            {isAction ? "Deny" : "Отклонить"}
           </button>
         )}
         {(card === null || loadFailed) && (

@@ -9,18 +9,28 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
 import {
+  ACTION_GRANT_TTL_MIN,
   adminScript,
   DEFAULT_CLI_PATH,
   dismissHarnessRequest,
+  readActiveActionGrants,
   readActiveUnlockedThreads,
+  readPendingActionRequests,
   readPendingHarnessRequests,
   REQUEST_TTL_MS,
+  respondToActionGate,
   respondToHarnessLock,
+  toActionGateInteraction,
   toHarnessLockInteraction,
   unlockHarnessThread,
 } from "../lib/harness-lock.ts";
 import { registerHttp } from "../lib/http.ts";
-import { HELPER_SHA256, resolveUnlockHelper } from "../lib/helper.ts";
+import {
+  HELPER_SHA256,
+  LEGACY_HELPER_SHA256,
+  resolveActionGrantHelper,
+  resolveUnlockHelper,
+} from "../lib/helper.ts";
 import { classify, createTracker, orderThreads } from "../lib/tracker.ts";
 
 const decision = (optionId) => ({ action: "decision", optionId });
@@ -346,4 +356,232 @@ test("the plugin pins agent-kit's helper hash and reads the helper's allowlist o
   const path = new URL("./fixtures/allowlist-from-helper.json", import.meta.url).pathname;
   const now = Date.parse("2026-12-13T12:00:00+00:00");
   assert.deepEqual(readActiveUnlockedThreads(path, now), new Set(["thr_29ezy5d5ah", "thr_futurekeys", "thr_remote"]));
+
+  const actionPath = new URL("./fixtures/allowlist-action-grant.json", import.meta.url).pathname;
+  assert.deepEqual(readActiveUnlockedThreads(actionPath, now), new Set(["thr_29ezy5d5ah", "thr_futurekeys"]));
+  assert.deepEqual(readActiveActionGrants(actionPath, now), new Set(["action-gate:thr_granite:1797163140000"]));
+});
+
+test("legacy v1 helper keeps working for unlock while action grants stay dormant until v2 is installed", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "island-helper-compat-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const parent = join(dir, "libexec"), path = join(parent, "zinit-harness-lock");
+  mkdirSync(parent, { mode: 0o755 });
+  chmodSync(dir, 0o755);
+  writeFileSync(path, "#!/usr/bin/python3 -I\n", { mode: 0o755 });
+  const digest = createHash("sha256").update(readFileSync(path)).digest("hex");
+  const me = process.getuid();
+  assert.equal(LEGACY_HELPER_SHA256, "7d16545af5ee8a4c91b95326c6f5938aecdc66887235704b896cbe132ab6d1d7");
+  assert.notEqual(HELPER_SHA256, LEGACY_HELPER_SHA256);
+  // Explicit pin matches unlock and action helper; wrong pin rejects both.
+  assert.equal(resolveUnlockHelper({ path, parents: [dir, parent], sha256: digest, ownerUid: me }), path);
+  assert.equal(resolveActionGrantHelper({ path, parents: [dir, parent], sha256: digest, ownerUid: me }), path);
+  assert.equal(resolveUnlockHelper({ path, parents: [dir, parent], sha256: [LEGACY_HELPER_SHA256, digest], ownerUid: me }), path);
+  assert.equal(resolveActionGrantHelper({ path, parents: [dir, parent], sha256: HELPER_SHA256, ownerUid: me }), null);
+});
+
+function actionRequest(threadId, overrides = {}) {
+  const createdAtMs = overrides.createdAtMs ?? Date.now();
+  const base = {
+    id: `action-gate:${threadId}:${createdAtMs}`,
+    kind: "action_gate",
+    threadId,
+    sourceThreadId: "thr_worker",
+    actionClass: "db_write",
+    actionKey: "0123456789abcdef0123456789abcdef",
+    tool: "Bash",
+    summary: "psql mothership UPDATE gtm.people",
+    proofSummary: "dry-run 3 rows; copy rollback exit 0",
+    proofSha: "a".repeat(64),
+    createdAtMs,
+    ...overrides,
+  };
+  for (const [k, v] of Object.entries(base)) if (v === undefined) delete base[k];
+  return base;
+}
+
+test("action_gate requests coexist with harness-lock cards, build strict grant-action scripts, and respect helper gating", async (t) => {
+  const { deps, read, allow, grant } = fixture(t);
+  const nowMs = Date.now();
+  const hReq = request("thr_granite", nowMs);
+  const dbReq = actionRequest("thr_granite", { createdAtMs: nowMs - 1000 });
+  const chatReq = actionRequest("thr_granite", {
+    createdAtMs: nowMs,
+    actionClass: "chat_send",
+    tool: "sdr_send_new_mail",
+    summary: "Send email to Granite Ridge buyer",
+    proofSummary: undefined,
+    proofSha: undefined,
+  });
+  const missingProof = actionRequest("thr_granite", { createdAtMs: nowMs - 2000, proofSha: undefined });
+  const grantedReq = actionRequest("thr_granite", { createdAtMs: nowMs - 3000, actionClass: "paid_run", proofSha: undefined });
+
+  const writeDoc = (doc) => {
+    writeFileSync(deps.requestsPath + ".tmp", JSON.stringify(doc));
+    renameSync(deps.requestsPath + ".tmp", deps.requestsPath);
+  };
+  writeDoc({
+    schema_version: 1,
+    requests: { [hReq.threadId]: hReq },
+    action_requests: {
+      [dbReq.id]: dbReq,
+      [chatReq.id]: chatReq,
+      [missingProof.id]: missingProof,
+      [grantedReq.id]: grantedReq,
+    },
+  });
+  // Active 12h harness unlock NEVER suppresses action_requests; only matching action_grants does.
+  writeFileSync(deps.allowlistPath, JSON.stringify({
+    schema_version: 1,
+    allowed_threads: { thr_granite: grant(nowMs + 60_000) },
+    manual_terminal_until: null,
+    action_grants: {
+      ["ag_" + "9".repeat(24)]: {
+        thread: grantedReq.sourceThreadId,
+        root: grantedReq.threadId,
+        action_class: "paid_run",
+        action_key: grantedReq.actionKey,
+        granted_at: new Date(nowMs - 1000).toISOString(),
+        expires_at: new Date(nowMs + 60_000).toISOString(),
+        uses_max: 1,
+        request_id: grantedReq.id,
+        via: "touch-id",
+      },
+    },
+  }));
+
+  const pending = readPendingActionRequests({ ...deps, nowMs });
+  assert.deepEqual([...pending.keys()].sort(), [dbReq.id, chatReq.id].sort());
+
+  // 1-time card rendering: class badge, proof summary, no 2h/12h selector.
+  const card = toActionGateInteraction(dbReq);
+  assert.equal(card.id, dbReq.id);
+  assert.equal(card.rawKind, "action_gate");
+  assert.equal(card.subjectKind, "action_gate");
+  assert.equal(card.kind, "approval");
+  assert.equal(card.toolName, "[DB WRITE] · Bash");
+  assert.ok(card.subtitle.includes(dbReq.summary));
+  assert.ok(card.subtitle.includes(dbReq.proofSummary));
+  assert.deepEqual(card.options.map((o) => [o.id, o.label]), [["allow_once", "Approve once (15 min)"], ["deny", "Deny"]]);
+
+  // adminScript uses server-side action fields only.
+  assert.equal(
+    adminScript(dbReq, HELPER),
+    `do shell script "/usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin ${HELPER} grant-action ${dbReq.sourceThreadId} --root ${dbReq.threadId} --request ${dbReq.id} --class db_write --action-key ${dbReq.actionKey} --ttl-min ${ACTION_GRANT_TTL_MIN} --via touch-id --proof-sha ${dbReq.proofSha}" with administrator privileges`,
+  );
+  assert.equal(
+    adminScript(chatReq, HELPER),
+    `do shell script "/usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin ${HELPER} grant-action ${chatReq.sourceThreadId} --root ${chatReq.threadId} --request ${chatReq.id} --class chat_send --action-key ${chatReq.actionKey} --ttl-min ${ACTION_GRANT_TTL_MIN} --via touch-id" with administrator privileges`,
+  );
+  assert.throws(() => adminScript(missingProof, HELPER), /proof/i);
+
+  // Refuses allow_for_session and refuses when v2 helper is not installed.
+  await assert.rejects(
+    respondToActionGate(dbReq.threadId, dbReq.id, decision("allow_for_session"), { ...deps, resolveActionHelper: () => HELPER }),
+  );
+  await assert.rejects(
+    respondToActionGate(dbReq.threadId, dbReq.id, decision("allow_once"), { ...deps, resolveActionHelper: () => null }),
+    /helper|reinstall/i,
+  );
+
+  // HTTP route dispatches action-gate locally; approve dismisses only that action request and preserves requests[root].
+  const scripts = [];
+  const actionDeps = {
+    ...deps,
+    resolveActionHelper: () => HELPER,
+    runAdmin: async (...args) => { scripts.push(args); },
+  };
+  const app = new Hono();
+  let refreshed = 0;
+  registerHttp({
+    sdk: { threads: { interactions: { get() { throw Error("should not reach sdk"); } } } },
+    http: { route: (method, path, fn) => app.on(method, path, fn) },
+  }, { harnessLock: actionDeps, reconcile: () => refreshed++ });
+  const post = (interactionId, payload) => app.request("http://127.0.0.1/actions/respond", {
+    method: "POST", headers: { "content-type": "application/json", "x-bb-plugin-token": "test" },
+    body: JSON.stringify({ threadId: dbReq.threadId, interactionId, payload }),
+  });
+
+  assert.equal((await post(dbReq.id, decision("allow_once"))).status, 200);
+  assert.equal(scripts.length, 1);
+  assert.equal(scripts[0][1], HELPER);
+  assert.ok(scripts[0][2].includes(`grant-action ${dbReq.sourceThreadId} --root ${dbReq.threadId} --request ${dbReq.id} --class db_write`));
+  assert.equal(refreshed, 1);
+  // Harness-lock request and other action_request are still intact.
+  const afterApprove = read();
+  assert.deepEqual(afterApprove.requests[hReq.threadId], hReq);
+  assert.equal(afterApprove.action_requests[dbReq.id], undefined);
+  assert.deepEqual(afterApprove.action_requests[chatReq.id], chatReq);
+
+  // Deny removes only chatReq and still preserves hReq.
+  assert.equal((await post(chatReq.id, decision("deny"))).status, 200);
+  const afterDeny = read();
+  assert.deepEqual(afterDeny.requests[hReq.threadId], hReq);
+  assert.equal(afterDeny.action_requests[chatReq.id], undefined);
+
+  // Cap at 20 pending action_requests, keeping the 20 newest.
+  allow({});
+  const many = {};
+  for (let i = 0; i < 25; i++) {
+    const r = actionRequest("thr_granite", {
+      createdAtMs: nowMs - (25 - i) * 1000,
+      actionClass: "paid_run",
+      proofSummary: undefined,
+      proofSha: undefined,
+    });
+    many[r.id] = r;
+  }
+  writeDoc({ schema_version: 1, requests: {}, action_requests: many });
+  const capped = readPendingActionRequests({ ...deps, nowMs });
+  assert.equal(capped.size, 20);
+  assert.equal([...capped.values()][0].createdAtMs, nowMs - 20 * 1000);
+  assert.equal([...capped.values()].at(-1).createdAtMs, nowMs - 1000);
+});
+
+test("tracker keeps action_gate cards dormant until v2 helper is installed and shows both cards on the same root once active", async (t) => {
+  const { deps } = fixture(t);
+  const now = Date.now(), listeners = new Map();
+  const row = {
+    id: "thr_granite", title: "Granite Ridge", projectId: "p", providerId: "claude", visibility: "visible",
+    archivedAt: null, deletedAt: null, status: "idle", statusChangedAt: now, updatedAt: now,
+    latestAttentionAt: 0, lastReadAt: 0, hasPendingInteraction: false,
+    activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 0 },
+  };
+  const hReq = request(row.id, now);
+  const aReq = actionRequest(row.id, { createdAtMs: now });
+  writeFileSync(deps.requestsPath + ".tmp", JSON.stringify({
+    schema_version: 1,
+    requests: { [row.id]: hReq },
+    action_requests: { [aReq.id]: aReq },
+  }));
+  renameSync(deps.requestsPath + ".tmp", deps.requestsPath);
+  const bb = {
+    events: { on: (name, fn) => listeners.set(name, fn) },
+    sdk: {
+      projects: { list: async () => [] },
+      threads: {
+        list: async () => [row],
+        timeline: async () => ({ rows: [] }),
+        interactions: { list: async () => [] },
+        events: { list: async () => [] },
+      },
+    },
+  };
+  let actionHelper = null;
+  const tracker = createTracker(
+    bb,
+    () => ({ maxIdleThreads: 0, showSubtasks: false, showContextUsage: false }),
+    () => {},
+    { ...deps, resolveActionHelper: () => actionHelper },
+  );
+  t.after(() => tracker.stop());
+  await tracker.start();
+  // Dormant when actionHelper is null (v1 helper installed): only harness-lock card surfaces.
+  assert.deepEqual(tracker.threads[0].interactions.map((c) => c.id), [hReq.id]);
+
+  // Once v2 helper is installed, both cards coexist on the same root without overwriting each other.
+  actionHelper = HELPER;
+  await tracker.reconcile();
+  assert.deepEqual(tracker.threads[0].interactions.map((c) => c.id), [hReq.id, aReq.id]);
+  assert.equal(tracker.threads[0].status, "needs_approval");
 });
